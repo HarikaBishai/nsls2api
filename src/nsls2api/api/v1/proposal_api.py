@@ -395,6 +395,7 @@ async def get_slack_channels_for_proposal(
 @router.post(
     "/proposal/{proposal_id}/slack-channels",
     dependencies=[Depends(validate_admin_role)],
+    deprecated=True,
 )
 async def create_slack_channels_for_proposal(
     proposal_id: str,

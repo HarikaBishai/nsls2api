@@ -5,13 +5,18 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from nsls2api.api.models.proposal_model import RecentProposalsList
+from nsls2api.api.v1 import proposal_api
 from nsls2api.infrastructure.security import set_user_role
 from nsls2api.main import app
 from nsls2api.models.apikeys import ApiUserRole
 from nsls2api.models.beamlines import Beamline
 from nsls2api.models.proposals import Proposal, User
-from nsls2api.models.slack_models import SlackChannel
-from nsls2api.services import proposal_service
+from nsls2api.models.slack_models import (
+    ProposalSlackChannel,
+    SlackChannel,
+    SlackConversation,
+)
+from nsls2api.services import proposal_service, slack_service
 
 test_beamline_name = "ZZZ"
 
@@ -412,3 +417,120 @@ async def test_slack_registration_deleted_before_write(slack_client, monkeypatch
         SLACK_PATH, json=[{"channel_name": "pass-314159", "channel_id": "C_NEW"}]
     )
     assert response.status_code == 404
+
+
+def test_slack_endpoint_openapi_contract():
+    schema = app.openapi()
+    base = "/v1/proposal/{proposal_id}/slack-channels"
+    paths = schema["paths"]
+    components = schema["components"]["schemas"]
+    for path, method, model in (
+        (f"{base}/spec", "get", "ProposalSlackChannelSpec"),
+        (base, "put", "SlackChannel"),
+    ):
+        response = paths[path][method]["responses"]["200"]["content"][
+            "application/json"
+        ]["schema"]
+        assert response["type"] == "array"
+        assert response["items"]["$ref"] == f"#/components/schemas/{model}"
+    assert set(components["ProposalSlackChannelSpec"]["properties"]) == {
+        "proposal_id",
+        "channel_name",
+        "channel_id",
+        "topic",
+        "beamlines",
+        "beamline_members",
+        "user_emails",
+    }
+    assert components["SlackChannelRegistration"]["additionalProperties"] is False
+    assert set(components["SlackChannelRegistration"]["required"]) == {
+        "channel_name",
+        "channel_id",
+    }
+    old_get = paths[base]["get"]["responses"]["200"]["content"]["application/json"][
+        "schema"
+    ]
+    assert old_get["items"]["$ref"] == "#/components/schemas/SlackConversation"
+    assert {"conversation_id", "name", "is_private"} <= set(
+        components["SlackConversation"]["properties"]
+    )
+    assert paths[base]["post"]["deprecated"] is True
+
+
+@pytest.mark.anyio
+async def test_slack_endpoint_legacy_calls(slack_client, api_key, monkeypatch):
+    channel = ProposalSlackChannel(
+        channel_name="pass-314159", channel_id="C_LEGACY", is_private=True
+    )
+
+    async def create_channels(proposal_id):
+        assert proposal_id == "314159"
+        return [channel]
+
+    def details(channel_id):
+        assert channel_id == "C_LEGACY"
+        return SlackConversation(
+            conversation_id=channel_id, name="pass-314159", is_private=True
+        )
+
+    monkeypatch.setattr(slack_service, "create_proposal_channels", create_channels)
+    monkeypatch.setattr(proposal_api, "get_conversation_details", details)
+    response = await slack_client.post(SLACK_PATH)
+    assert response.status_code == 200
+    assert response.json() == [channel.model_dump()]
+    proposal = await Proposal.find_one(Proposal.proposal_id == "314159")
+    assert proposal.slack_channels == [
+        SlackChannel(channel_name="pass-314159", channel_id="C_LEGACY")
+    ]
+    response = await slack_client.get(SLACK_PATH)
+    assert response.status_code == 200
+    assert response.json()[0]["conversation_id"] == "C_LEGACY"
+    assert response.json()[0]["name"] == "pass-314159"
+    assert response.json()[0]["is_private"] is True
+    response = await slack_client.post(
+        SLACK_PATH, headers={"Authorization": api_key["key"]}
+    )
+    assert response.status_code == 401
+
+
+@pytest.mark.anyio
+async def test_slack_new_endpoints_make_no_slack_calls(slack_client, monkeypatch):
+    def forbid_slack(*args, **kwargs):
+        pytest.fail("New endpoints must not call Slack")
+
+    monkeypatch.setattr(slack_service, "WebClient", forbid_slack)
+    monkeypatch.setattr(slack_service, "create_proposal_channels", forbid_slack)
+    monkeypatch.setattr(proposal_api, "get_conversation_details", forbid_slack)
+    response = await slack_client.get(f"{SLACK_PATH}/spec")
+    assert response.status_code == 200
+    response = await slack_client.put(
+        SLACK_PATH, json=[{"channel_name": "pass-314159", "channel_id": "C_NEW"}]
+    )
+    assert response.status_code == 200
+    assert response.json() == [{"channel_name": "pass-314159", "channel_id": "C_NEW"}]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "method,service_name,suffix",
+    [
+        ("get", "get_slack_channel_spec_for_proposal", "/spec"),
+        ("put", "register_slack_channels_for_proposal", ""),
+    ],
+)
+async def test_slack_new_endpoints_unexpected_errors_are_private(
+    admin_api_key, monkeypatch, method, service_name, suffix
+):
+    async def fail(*args, **kwargs):
+        raise ValueError("synthetic-internal-database-details")
+
+    monkeypatch.setattr(proposal_service, service_name, fail)
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+        headers={"Authorization": admin_api_key["key"]},
+    ) as client:
+        kwargs = {"json": []} if method == "put" else {}
+        response = await client.request(method, f"{SLACK_PATH}{suffix}", **kwargs)
+    assert response.status_code == 500
+    assert "synthetic-internal-database-details" not in response.text

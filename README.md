@@ -41,6 +41,71 @@ directory as the json files).
 3. Ensure that you have the `bnlroot.crt` file (which is deployed to all BNL managed machines) in the location specified
    within the `.env` file.
 
+### Proposal Slack channel specification and registration
+
+These admin-only endpoints let an external job create Slack channels while
+nsls2api supplies the naming rules and stores the resulting IDs. Neither new
+endpoint calls Slack. Send an admin API key as the raw `Authorization` header
+value, without a `Bearer` prefix. Do not put the key in a URL or request body.
+
+`GET /v1/proposal/{proposal_id}/slack-channels/spec` returns a list: the general
+channel first, followed by the beamline channels. For example, one list entry
+is:
+
+```json
+{
+  "proposal_id": "314159",
+  "channel_name": "pass-314159",
+  "channel_id": null,
+  "topic": "Discussion channel for proposal 314159 - PI: Unknown Unknown - Title: Test Proposal",
+  "beamlines": ["ZZZ"],
+  "beamline_members": {
+    "ZZZ": {
+      "slack_channel_managers": [],
+      "slack_beamline_bot_user_id": null
+    }
+  },
+  "user_emails": ["member@example.org"]
+}
+```
+
+`channel_id` is the stored ID matching that exact channel name, or `null`.
+Each channel's `beamline_members` map contains only its beamlines, with raw
+stored manager and bot user IDs. Proposal e-mails are trimmed, deduplicated,
+and omit blank values. Missing Slack metadata yields empty manager lists and
+null bot IDs. The spec includes all proposal beamlines, regardless of
+`slack_autocreate_channels`; filtering enabled beamlines and truncating long
+topics are the client's responsibility. GET never updates the proposal.
+
+`PUT /v1/proposal/{proposal_id}/slack-channels` accepts a bare list:
+
+```json
+[
+  {"channel_name": "pass-314159", "channel_id": "C_EXAMPLE"}
+]
+```
+
+It atomically merges by name and returns the complete stored channel list
+with those two fields. Submitted names must be generated for this proposal;
+omitted entries, including historic names, are preserved. Registering an
+existing name replaces its ID; repeating a request does not duplicate entries.
+Concurrent registrations for different names are preserved, while the last
+database write wins for the same name. A nonempty registration updates
+`last_updated` without changing unrelated proposal fields. An empty list is
+a no-op, including its timestamp; it does not clear channels.
+
+Missing/invalid/non-admin keys return 401; a missing proposal returns 404.
+Malformed bodies, extra fields, duplicate or unknown names, non-string values,
+and empty or whitespace-padded names/IDs return 422 without a write. Slack IDs
+are recorded without live Slack validation.
+
+The existing `GET /v1/proposal/{proposal_id}/slack-channels` still returns live
+Slack details with `conversation_id`, `name`, and `is_private`. For private
+channels registered by a different bot, that GET still requires the API's bot
+to be a member. The old POST at the same path is deprecated, but remains
+available with its existing admin guard and behavior. Existing beamline Slack
+readers are unchanged.
+
 ### Logging to Loki
 
 When started with `uvicorn_log_config.yml` (as the container is), application (`uvicorn.error`) logs can also be pushed to
