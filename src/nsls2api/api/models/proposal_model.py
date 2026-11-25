@@ -5,6 +5,20 @@ import pydantic
 from nsls2api.api.models.facility_model import FacilityName
 from nsls2api.models.beamlines import DirectoryGranularity
 from nsls2api.models.proposals import Proposal, User
+from nsls2api.models.slack_models import SlackChannelToCreate
+
+
+class SlackBeamlineMembers(pydantic.BaseModel):
+    slack_channel_managers: list[str] = pydantic.Field(default_factory=list)
+    slack_beamline_bot_user_id: str | None = None
+
+
+class ProposalSlackChannelSpec(SlackChannelToCreate):
+    channel_id: str | None = None
+    beamline_members: dict[str, SlackBeamlineMembers] = pydantic.Field(
+        default_factory=dict
+    )
+    user_emails: list[str] = pydantic.Field(default_factory=list)
 
 
 class UsernamesList(pydantic.BaseModel):

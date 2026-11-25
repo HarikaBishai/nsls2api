@@ -10,6 +10,7 @@ from nsls2api.api.models.proposal_model import (
     ProposalDirectoriesList,
     ProposalFullDetailsList,
     ProposalIdDataSessionList,
+    ProposalSlackChannelSpec,
     ProposalUser,
     ProposalUserList,
     RecentProposal,
@@ -323,6 +324,21 @@ async def get_proposal_directories(proposal_id: str) -> ProposalDirectoriesList:
         directory_count=len(directories),
     )
     return response_model
+
+
+@router.get(
+    "/proposal/{proposal_id}/slack-channels/spec",
+    response_model=list[ProposalSlackChannelSpec],
+    dependencies=[Depends(validate_admin_role)],
+)
+async def get_slack_channel_spec_for_proposal(
+    proposal_id: str,
+) -> list[ProposalSlackChannelSpec]:
+    """Return proposed channels and stored membership metadata; never call Slack."""
+    try:
+        return await proposal_service.get_slack_channel_spec_for_proposal(proposal_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
 
 
 @router.get("/proposal/{proposal_id}/slack-channels")
