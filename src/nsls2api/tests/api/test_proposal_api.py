@@ -1,3 +1,6 @@
+import asyncio
+import datetime
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -8,6 +11,7 @@ from nsls2api.models.apikeys import ApiUserRole
 from nsls2api.models.beamlines import Beamline
 from nsls2api.models.proposals import Proposal, User
 from nsls2api.models.slack_models import SlackChannel
+from nsls2api.services import proposal_service
 
 test_beamline_name = "ZZZ"
 
@@ -205,3 +209,206 @@ async def test_slack_spec_auth_and_missing_proposal(slack_client, api_key):
     assert (
         response.json()["detail"] == "Could not find a proposal with an ID of missing"
     )
+
+
+@pytest.mark.anyio
+async def test_slack_registration_merges_and_repeats(slack_client):
+    proposal = await Proposal.find_one(Proposal.proposal_id == "314159")
+    proposal.last_updated = datetime.datetime(1999, 1, 1)
+    proposal.slack_channels = [
+        SlackChannel(channel_name="pass-314159", channel_id="C_OLD"),
+        SlackChannel(channel_name="pass-314159-old", channel_id="C_HISTORIC"),
+    ]
+    await proposal.save()
+    before = (await Proposal.get(proposal.id)).model_dump()
+    submitted = [
+        {"channel_name": "pass-314159-zzz", "channel_id": "C_BEAMLINE"},
+        {"channel_name": "pass-314159", "channel_id": "C_NEW"},
+    ]
+    expected = [
+        {"channel_name": "pass-314159-old", "channel_id": "C_HISTORIC"},
+        *submitted,
+    ]
+    response = await slack_client.put(SLACK_PATH, json=submitted)
+    assert response.status_code == 200
+    assert response.json() == expected
+    after = (await Proposal.get(proposal.id)).model_dump()
+    assert after["slack_channels"] == expected
+    assert after["last_updated"] > before["last_updated"]
+    unchanged = set(before) - {"slack_channels", "last_updated"}
+    assert {k: after[k] for k in unchanged} == {k: before[k] for k in unchanged}
+    repeated = await slack_client.put(SLACK_PATH, json=submitted)
+    assert repeated.status_code == 200
+    assert repeated.json() == expected
+    spec = await slack_client.get(f"{SLACK_PATH}/spec")
+    assert spec.status_code == 200
+    assert [c["channel_id"] for c in spec.json()] == ["C_NEW", "C_BEAMLINE"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "storage",
+    [None, [], [SlackChannel(channel_name="pass-314159", channel_id="C_OLD")]],
+)
+async def test_slack_registration_empty_and_null_storage(slack_client, storage):
+    proposal = await Proposal.find_one(Proposal.proposal_id == "314159")
+    proposal.slack_channels = storage
+    await proposal.save()
+    before = (await Proposal.get(proposal.id)).model_dump()
+    response = await slack_client.put(SLACK_PATH, json=[])
+    assert response.status_code == 200
+    assert response.json() == [c.model_dump() for c in storage or []]
+    assert (await Proposal.get(proposal.id)).model_dump() == before
+    submitted = [{"channel_name": "pass-314159", "channel_id": "C_NEW"}]
+    response = await slack_client.put(SLACK_PATH, json=submitted)
+    assert response.status_code == 200
+    assert response.json() == submitted
+    assert (await Proposal.get(proposal.id)).slack_channels == [
+        SlackChannel(**submitted[0])
+    ]
+
+
+INVALID_REGISTRATIONS = [
+    {},
+    None,
+    "not-a-list",
+    [{}],
+    [{"channel_name": "pass-314159"}],
+    [{"channel_id": "C_NEW"}],
+    *[
+        [{"channel_name": "pass-314159", "channel_id": value}]
+        for value in (None, 123, "", " ", " C_NEW", "C_NEW ")
+    ],
+    *[
+        [{"channel_name": value, "channel_id": "C_NEW"}]
+        for value in (None, 123, "", " ", " pass-314159", "pass-314159 ")
+    ],
+    [{"channel_name": "pass-314159", "channel_id": "C_NEW", "extra": True}],
+    [
+        {"channel_name": "pass-314159", "channel_id": "C_NEW"},
+        {"channel_name": "pass-314159", "channel_id": "C_OTHER"},
+    ],
+    [{"channel_name": "pass-999999", "channel_id": "C_NEW"}],
+    [
+        {"channel_name": "pass-314159", "channel_id": "C_NEW"},
+        {"channel_name": "pass-999999", "channel_id": "C_OTHER"},
+    ],
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body", INVALID_REGISTRATIONS)
+async def test_slack_registration_invalid_body(slack_client, body):
+    proposal = await Proposal.find_one(Proposal.proposal_id == "314159")
+    proposal.slack_channels = [
+        SlackChannel(channel_name="pass-314159", channel_id="C_OLD")
+    ]
+    await proposal.save()
+    before = (await Proposal.get(proposal.id)).model_dump()
+    response = await slack_client.put(SLACK_PATH, json=body)
+    assert response.status_code == 422
+    assert (await Proposal.get(proposal.id)).model_dump() == before
+
+
+@pytest.mark.anyio
+async def test_slack_registration_auth_and_missing_proposal(slack_client, api_key):
+    proposal = await Proposal.find_one(Proposal.proposal_id == "314159")
+    before = proposal.model_dump()
+    body = [{"channel_name": "pass-314159", "channel_id": "C_NEW"}]
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for headers in (
+            {},
+            {"Authorization": "nsls2-api-invalid"},
+            {"Authorization": api_key["key"]},
+        ):
+            response = await client.put(SLACK_PATH, json=body, headers=headers)
+            assert response.status_code == 401
+        await set_user_role("test_user", ApiUserRole.staff)
+        response = await client.put(
+            SLACK_PATH, json=body, headers={"Authorization": api_key["key"]}
+        )
+        assert response.status_code == 401
+    assert (await Proposal.get(proposal.id)).model_dump() == before
+    response = await slack_client.put("/v1/proposal/missing/slack-channels", json=body)
+    assert response.status_code == 404
+    assert (
+        response.json()["detail"] == "Could not find a proposal with an ID of missing"
+    )
+
+
+@pytest.mark.anyio
+async def test_slack_registration_concurrent_partial_merges(slack_client, monkeypatch):
+    proposal = await Proposal.find_one(Proposal.proposal_id == "314159")
+    proposal.slack_channels = [
+        SlackChannel(channel_name="pass-314159-old", channel_id="C_HISTORIC")
+    ]
+    await proposal.save()
+    read_barrier = asyncio.Barrier(2)
+    write_barrier = asyncio.Barrier(2)
+    seen_tasks = set()
+    lookup = proposal_service.proposal_by_id
+    collection_type = type(Proposal.get_pymongo_collection())
+    update = collection_type.find_one_and_update
+
+    async def synchronized_lookup(proposal_id):
+        result = await lookup(proposal_id)
+        task = asyncio.current_task()
+        if task not in seen_tasks:
+            seen_tasks.add(task)
+            await read_barrier.wait()
+        return result
+
+    async def synchronized_update(self, *args, **kwargs):
+        if self.name == "proposals":
+            await write_barrier.wait()
+        return await update(self, *args, **kwargs)
+
+    monkeypatch.setattr(proposal_service, "proposal_by_id", synchronized_lookup)
+    monkeypatch.setattr(collection_type, "find_one_and_update", synchronized_update)
+    responses = await asyncio.wait_for(
+        asyncio.gather(
+            slack_client.put(
+                SLACK_PATH,
+                json=[{"channel_name": "pass-314159", "channel_id": "C_GENERAL"}],
+            ),
+            slack_client.put(
+                SLACK_PATH,
+                json=[{"channel_name": "pass-314159-zzz", "channel_id": "C_BEAMLINE"}],
+            ),
+        ),
+        timeout=10,
+    )
+    assert [r.status_code for r in responses] == [200, 200]
+    stored = (await Proposal.get(proposal.id)).slack_channels
+    assert len(stored) == 3
+    assert {c.channel_name: c.channel_id for c in stored} == {
+        "pass-314159-old": "C_HISTORIC",
+        "pass-314159": "C_GENERAL",
+        "pass-314159-zzz": "C_BEAMLINE",
+    }
+
+
+@pytest.mark.anyio
+async def test_slack_registration_dollar_id_is_literal(slack_client):
+    submitted = [{"channel_name": "pass-314159", "channel_id": "$title"}]
+    response = await slack_client.put(SLACK_PATH, json=submitted)
+    assert response.status_code == 200
+    assert response.json() == submitted
+
+
+@pytest.mark.anyio
+async def test_slack_registration_deleted_before_write(slack_client, monkeypatch):
+    collection_type = type(Proposal.get_pymongo_collection())
+    update = collection_type.find_one_and_update
+
+    async def delete_before_update(self, query, *args, **kwargs):
+        await self.delete_one(query)
+        return await update(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(collection_type, "find_one_and_update", delete_before_update)
+    response = await slack_client.put(
+        SLACK_PATH, json=[{"channel_name": "pass-314159", "channel_id": "C_NEW"}]
+    )
+    assert response.status_code == 404

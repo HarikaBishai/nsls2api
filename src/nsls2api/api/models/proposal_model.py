@@ -5,7 +5,7 @@ import pydantic
 from nsls2api.api.models.facility_model import FacilityName
 from nsls2api.models.beamlines import DirectoryGranularity
 from nsls2api.models.proposals import Proposal, User
-from nsls2api.models.slack_models import SlackChannelToCreate
+from nsls2api.models.slack_models import SlackChannel, SlackChannelToCreate
 
 
 class SlackBeamlineMembers(pydantic.BaseModel):
@@ -19,6 +19,17 @@ class ProposalSlackChannelSpec(SlackChannelToCreate):
         default_factory=dict
     )
     user_emails: list[str] = pydantic.Field(default_factory=list)
+
+
+class SlackChannelRegistration(SlackChannel):
+    model_config = pydantic.ConfigDict(strict=True, extra="forbid")
+
+    @pydantic.field_validator("channel_id", "channel_name")
+    @classmethod
+    def require_nonblank_unpadded_string(cls, value: str) -> str:
+        if not value or value != value.strip():
+            raise ValueError("Must be nonempty with no surrounding whitespace")
+        return value
 
 
 class UsernamesList(pydantic.BaseModel):

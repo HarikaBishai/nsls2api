@@ -16,6 +16,7 @@ from nsls2api.api.models.proposal_model import (
     RecentProposal,
     RecentProposalsList,
     SingleProposal,
+    SlackChannelRegistration,
     UsernamesList,
 )
 from nsls2api.infrastructure.logging import logger
@@ -339,6 +340,25 @@ async def get_slack_channel_spec_for_proposal(
         return await proposal_service.get_slack_channel_spec_for_proposal(proposal_id)
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@router.put(
+    "/proposal/{proposal_id}/slack-channels",
+    response_model=list[SlackChannel],
+    dependencies=[Depends(validate_admin_role)],
+)
+async def register_slack_channels_for_proposal(
+    proposal_id: str, channels: list[SlackChannelRegistration]
+) -> list[SlackChannel]:
+    """Register externally created channel IDs; omitted channels are preserved."""
+    try:
+        return await proposal_service.register_slack_channels_for_proposal(
+            proposal_id, channels
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except proposal_service.SlackChannelRegistrationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @router.get("/proposal/{proposal_id}/slack-channels")
