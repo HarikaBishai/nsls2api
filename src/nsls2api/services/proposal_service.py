@@ -6,6 +6,7 @@ from beanie.odm.operators.find.array import ElemMatch
 from beanie.operators import And, In, Or, RegEx, Text
 from faker import Faker
 from faker.providers import date_time, python
+from pymongo import ReturnDocument
 
 from nsls2api.api.models.facility_model import FacilityName
 from nsls2api.api.models.proposal_model import (
@@ -15,7 +16,10 @@ from nsls2api.api.models.proposal_model import (
     ProposalDiagnostics,
     ProposalFullDetails,
     ProposalIdDataSession,
+    ProposalSlackChannelSpec,
     ProposalsToChangeList,
+    SlackBeamlineMembers,
+    SlackChannelRegistration,
 )
 from nsls2api.infrastructure.logging import logger
 from nsls2api.models.cycles import Cycle
@@ -29,6 +33,10 @@ from nsls2api.services import (
     pass_service,
 )
 from nsls2api.services.bnlpeople_service import AmbiguousPersonLookupError
+
+
+class SlackChannelRegistrationError(ValueError):
+    """A registration list violates the proposal's channel-name contract."""
 
 
 async def get_locked_proposals(
@@ -226,7 +234,7 @@ async def get_slack_channels_to_create_for_proposal(
 ) -> list[SlackChannelToCreate]:
     channel_list = []
 
-    beamline_list = await beamlines_for_proposal(proposal_id)
+    beamline_list = await beamlines_for_proposal(proposal_id) or []
     channel_base_name = generate_data_session_for_proposal(proposal_id).lower()
 
     common_topic_text = f"Discussion channel for proposal {proposal_id}"
@@ -271,6 +279,110 @@ async def get_slack_channels_to_create_for_proposal(
             channel_list.append(beamline_channel)
 
     return channel_list
+
+
+async def get_slack_channel_spec_for_proposal(
+    proposal_id: str,
+) -> list[ProposalSlackChannelSpec]:
+    """Describe required channels using stored data only, without calling Slack."""
+    proposal = await proposal_by_id(proposal_id)
+    channels = await get_slack_channels_to_create_for_proposal(proposal_id)
+    stored_ids = {
+        channel.channel_name: channel.channel_id
+        for channel in proposal.slack_channels or []
+    }
+    emails = list(
+        dict.fromkeys(
+            user.email.strip() for user in proposal.users or [] if user.email.strip()
+        )
+    )
+    beamline_members = {}
+    for channel in channels:
+        for beamline in channel.beamlines or []:
+            if beamline not in beamline_members:
+                beamline_members[beamline] = SlackBeamlineMembers(
+                    slack_channel_managers=(
+                        await beamline_service.slack_channel_managers(beamline) or []
+                    ),
+                    slack_beamline_bot_user_id=(
+                        await beamline_service.slack_beamline_bot_user_id(beamline)
+                    ),
+                )
+    return [
+        ProposalSlackChannelSpec(
+            **channel.model_dump(),
+            channel_id=stored_ids.get(channel.channel_name),
+            beamline_members={
+                beamline: beamline_members[beamline]
+                for beamline in channel.beamlines or []
+            },
+            user_emails=emails,
+        )
+        for channel in channels
+    ]
+
+
+async def register_slack_channels_for_proposal(
+    proposal_id: str, channels: list[SlackChannelRegistration]
+) -> list[SlackChannel]:
+    """Atomically merge channel IDs without overwriting other proposal fields."""
+    proposal = await proposal_by_id(proposal_id)
+    if not channels:
+        return proposal.slack_channels or []
+
+    names = [channel.channel_name for channel in channels]
+    if len(set(names)) != len(names):
+        raise SlackChannelRegistrationError("Duplicate channel names are not allowed")
+    allowed_names = {
+        channel.channel_name
+        for channel in await get_slack_channels_to_create_for_proposal(proposal_id)
+    }
+    if not set(names).issubset(allowed_names):
+        raise SlackChannelRegistrationError(
+            "Channel names must match the proposal's generated channels"
+        )
+
+    updated = await Proposal.get_pymongo_collection().find_one_and_update(
+        {"_id": proposal.id},
+        [
+            {
+                "$set": {
+                    "slack_channels": {
+                        "$concatArrays": [
+                            {
+                                "$filter": {
+                                    "input": {"$ifNull": ["$slack_channels", []]},
+                                    "as": "channel",
+                                    "cond": {
+                                        "$not": [
+                                            {
+                                                "$in": [
+                                                    "$$channel.channel_name",
+                                                    {"$literal": names},
+                                                ]
+                                            }
+                                        ]
+                                    },
+                                }
+                            },
+                            {
+                                "$literal": [
+                                    channel.model_dump() for channel in channels
+                                ]
+                            },
+                        ]
+                    },
+                    "last_updated": datetime.datetime.now(),
+                }
+            }
+        ],
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated is None:
+        raise LookupError(f"Could not find a proposal with an ID of {proposal_id}")
+    return [
+        SlackChannel.model_validate(channel) for channel in updated["slack_channels"]
+    ]
 
 
 async def proposal_by_id(proposal_id: str) -> Proposal:
@@ -544,7 +656,7 @@ async def safs_from_proposal(proposal_id: str) -> list[str] | None:
 async def pi_from_proposal(proposal_id: str) -> list[User] | None:
     proposal = await proposal_by_id(proposal_id)
 
-    pi = [u for u in proposal.users if u.is_pi]
+    pi = [u for u in proposal.users or [] if u.is_pi]
 
     if len(pi) == 0:
         raise LookupError(f"Proposal {proposal_id} does not contain any PIs.")
@@ -643,7 +755,9 @@ async def directories(proposal_id: str):
         error_msg.append(error_text)
 
     if not await has_valid_cycle(proposal) and not await is_commissioning(proposal):
-        error_text = f"Proposal {proposal.proposal_id!s} does not contain any cycle information."
+        error_text = (
+            f"Proposal {proposal.proposal_id!s} does not contain any cycle information."
+        )
         logger.error(error_text)
         error_msg.append(error_text)
 
