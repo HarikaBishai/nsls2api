@@ -1,3 +1,4 @@
+import logging
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
@@ -15,6 +16,7 @@ from nsls2api.services import (
 from nsls2api.services.bnlpeople_service import UsernameLookupStatus
 
 PROPOSAL_ID = "999888"
+APP_LOGGER = "uvicorn.error.nsls2api"
 
 
 def pass_person(bnl_id: str | None, email: str) -> dict:
@@ -105,6 +107,47 @@ async def test_any_directory_error_is_failed(monkeypatch, error):
 
     assert result.status == UsernameLookupStatus.FAILED
     assert result.username is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("directory", "cause"),
+    [
+        (AsyncMock(side_effect=httpx.ConnectError("refused")), "ConnectError"),
+        (AsyncMock(side_effect=httpx.ReadTimeout("")), "ReadTimeout"),
+        (
+            AsyncMock(
+                side_effect=httpx.HTTPStatusError(
+                    "Server error '500 Internal Server Error'\nFor more information",
+                    request=httpx.Request("GET", "https://example.org"),
+                    response=httpx.Response(500),
+                )
+            ),
+            "500 Internal Server Error",
+        ),
+        (
+            AsyncMock(return_value=[{"ActiveDirectoryName": 123}]),
+            "ActiveDirectoryName: Input should be a valid string",
+        ),
+    ],
+)
+async def test_failed_lookup_logs_one_line_warning_without_traceback(
+    monkeypatch, caplog, directory, cause
+):
+    monkeypatch.setattr(bnlpeople_service, "_call_bnlpeople_webservice", directory)
+
+    with caplog.at_level(logging.DEBUG, logger=APP_LOGGER):
+        await bnlpeople_service.get_username_by_id("50001")
+
+    records = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].exc_info is None
+    message = records[0].getMessage()
+    assert "50001" in message
+    assert cause in message
+    assert "\n" not in message
+    assert "123" not in message
 
 
 @pytest.mark.anyio

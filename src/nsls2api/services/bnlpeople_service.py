@@ -88,14 +88,15 @@ async def get_username_by_id(lifenumber: str | None) -> UsernameLookupResult:
 
     try:
         person = await _call_bnlpeople_webservice(url)
-    except Exception:
-        logger.exception(
-            f"BNL People API query failed for lifenumber {lifenumber}"
+    except Exception as error:
+        # No traceback: an outage fails every lookup in a job.
+        logger.warning(
+            f"BNL People API query failed for lifenumber {lifenumber}: {error!r}"
         )
         return UsernameLookupResult(UsernameLookupStatus.FAILED)
 
     if not isinstance(person, list):
-        logger.error(
+        logger.warning(
             f"BNL People API returned an invalid response for lifenumber {lifenumber}"
         )
         return UsernameLookupResult(UsernameLookupStatus.FAILED)
@@ -107,7 +108,7 @@ async def get_username_by_id(lifenumber: str | None) -> UsernameLookupResult:
         return UsernameLookupResult(UsernameLookupStatus.NOT_FOUND)
 
     if len(person) > 1:
-        logger.error(
+        logger.warning(
             f"BNL People API returned {len(person)} people for employee/life number '{lifenumber}' - ambiguous result"
         )
         return UsernameLookupResult(UsernameLookupStatus.FAILED)
@@ -115,7 +116,7 @@ async def get_username_by_id(lifenumber: str | None) -> UsernameLookupResult:
     # All BNLPerson fields are optional, so without this check an empty or
     # unexpected record would validate and count as NOT_FOUND.
     if not isinstance(person[0], dict) or "ActiveDirectoryName" not in person[0]:
-        logger.error(
+        logger.warning(
             f"BNL People API returned invalid person data for lifenumber {lifenumber}: "
             "missing ActiveDirectoryName"
         )
@@ -123,9 +124,14 @@ async def get_username_by_id(lifenumber: str | None) -> UsernameLookupResult:
 
     try:
         bnl_person = BNLPerson.model_validate(person[0])
-    except ValidationError:
-        logger.exception(
-            f"BNL People API returned invalid person data for lifenumber {lifenumber}"
+    except ValidationError as error:
+        problems = "; ".join(
+            f"{'.'.join(map(str, e['loc']))}: {e['msg']}"
+            for e in error.errors(include_input=False, include_url=False)
+        )
+        logger.warning(
+            f"BNL People API returned invalid person data for lifenumber {lifenumber}: "
+            f"{problems}"
         )
         return UsernameLookupResult(UsernameLookupStatus.FAILED)
 
