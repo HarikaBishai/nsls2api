@@ -169,6 +169,19 @@ def test_streams_carry_the_standard_labels_and_level_stays_in_the_line(configure
     assert [line["level"] for line in recorder.lines()] == ["ERROR", "WARNING"]
 
 
+def test_host_label_defaults_to_the_fully_qualified_hostname(loki_env):
+    loki_env.setenv("LOKI_HOST", "")
+    loki_env.setattr(
+        "nsls2api.infrastructure.loki.socket.gethostname", lambda: "api-test"
+    )
+    loki_env.setattr(
+        "nsls2api.infrastructure.loki.socket.getfqdn", lambda: "api-test.nsls2.bnl.gov"
+    )
+    handler = loki_handler()
+
+    assert handler.labels["host"] == "api-test.nsls2.bnl.gov"
+
+
 @pytest.mark.parametrize("level", [logging.WARNING, logging.ERROR, logging.CRITICAL])
 def test_tracebacks_are_pushed_at_every_level_with_the_key_redacted(configured, level):
     handler, recorder = configured

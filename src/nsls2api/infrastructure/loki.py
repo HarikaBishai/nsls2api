@@ -217,11 +217,11 @@ def loki_handler() -> logging.Handler:
         return logging.NullHandler()
 
     # The standard label set of the NSLS-II Loki how-to; the level stays a field of
-    # each JSON line (``| json | level="ERROR"``) rather than a label.
+    # each JSON line, which Loki detects (``| detected_level="error"``), not a label.
     labels = {
         "service_name": _SERVICE_NAME,
         "deployment_environment_name": settings.loki_environment,
-        "host": settings.loki_host or socket.gethostname(),
+        "host": settings.loki_host or socket.getfqdn(),
     }
     secret_forms = _secret_forms(settings)
     handler = SerializedLokiHandler(
