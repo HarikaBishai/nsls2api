@@ -25,7 +25,37 @@ from nsls2api.services import (
     pass_service,
     proposal_service,
 )
-from nsls2api.services.bnlpeople_service import AmbiguousPersonLookupError
+from nsls2api.services.bnlpeople_service import UsernameLookupStatus, is_lookup_id
+
+
+def _stored_users_by_bnl_id(users: list[User] | None) -> dict[str, User]:
+    """Index stored users by BNL ID (case-insensitive); placeholder IDs are left out."""
+    stored_users: dict[str, User] = {}
+    for user in users or []:
+        bnl_id = user.bnl_id
+        if bnl_id is None or not is_lookup_id(bnl_id):
+            continue
+        key = bnl_id.casefold()
+        # On a duplicate BNL ID, prefer the entry that has a username.
+        if key not in stored_users or (
+            user.username and not stored_users[key].username
+        ):
+            stored_users[key] = user
+    return stored_users
+
+
+def _stored_user(stored_users: dict[str, User], bnl_id: str | None) -> User | None:
+    return stored_users.get(bnl_id.casefold()) if bnl_id is not None else None
+
+
+async def _username_for_sync(bnl_id: str | None, stored: User | None) -> str | None:
+    if not is_lookup_id(bnl_id):
+        return None
+
+    result = await bnlpeople_service.get_username_by_id(bnl_id)
+    if result.status == UsernameLookupStatus.FAILED:
+        return stored.username if stored else None
+    return result.username
 
 
 async def worker_synchronize_dataadmins(skip_beamlines=False) -> None:
@@ -227,6 +257,10 @@ async def synchronize_proposal_from_pass(
 
     This function fetches proposal details, associated SAFs, beamlines, and users from PASS,
     and updates or inserts the corresponding Proposal document in the database.
+    PASS decides who is on the proposal. For each of those people, a failed
+    directory lookup keeps the username stored for the same BNL ID; a
+    not-found result clears it.
+    Empty IDs and the TBD and IDK placeholders are not looked up or matched.
 
     :param proposal_id: The PASS proposal ID to synchronize.
     :type proposal_id: str
@@ -237,6 +271,11 @@ async def synchronize_proposal_from_pass(
     beamline_list = []
     user_list = []
     saf_list = []
+
+    current_proposal = await Proposal.find_one(Proposal.proposal_id == str(proposal_id))
+    stored_users = _stored_users_by_bnl_id(
+        current_proposal.users if current_proposal is not None else None
+    )
 
     try:
         pass_proposal: PassProposal = await pass_service.get_proposal(
@@ -277,25 +316,21 @@ async def synchronize_proposal_from_pass(
     # Get the users for this proposal
     for user in pass_proposal.Experimenters:
         user_is_pi = False
-        bnl_username = None
 
         if pass_proposal.PI is None:
             logger.warning(f"Proposal {proposal_id} does not have a PI.")
             continue
         else:
-            if str(pass_proposal.PI.BNL_ID).casefold() == str(user.BNL_ID).casefold():
+            if (
+                is_lookup_id(pass_proposal.PI.BNL_ID)
+                and is_lookup_id(user.BNL_ID)
+                and pass_proposal.PI.BNL_ID.casefold() == user.BNL_ID.casefold()
+            ):
                 user_is_pi = True
                 pi_found_in_experimenters = True
-        try:
-            logger.debug(
-                f"Looking up username for employee/life number = {user.BNL_ID}"
-            )
-            bnl_username = await bnlpeople_service.get_username_by_id(user.BNL_ID)
-            logger.debug(f"     ---> {bnl_username}")
-        except (AmbiguousPersonLookupError, LookupError):
-            logger.error(
-                f"Error obtaining username for BNL ID '{user.BNL_ID}'"
-            )
+
+        stored_user = _stored_user(stored_users, user.BNL_ID)
+        bnl_username = await _username_for_sync(user.BNL_ID, stored_user)
 
         userinfo = User(
             first_name=user.First_Name,
@@ -311,15 +346,8 @@ async def synchronize_proposal_from_pass(
     # Let's add the PI explicitly anyway as PASS sometimes includes the PI in the
     # Experimenters list and sometimes not.
     if pass_proposal.PI and not pi_found_in_experimenters:
-        bnl_username = None
-        try:
-            bnl_username = await bnlpeople_service.get_username_by_id(
-                pass_proposal.PI.BNL_ID
-            )
-        except (AmbiguousPersonLookupError, LookupError):
-            logger.error(
-                f"Error obtaining username for PI with BNL ID '{pass_proposal.PI.BNL_ID}'"
-            )
+        stored_user = _stored_user(stored_users, pass_proposal.PI.BNL_ID)
+        bnl_username = await _username_for_sync(pass_proposal.PI.BNL_ID, stored_user)
         pi_info = User(
             first_name=pass_proposal.PI.First_Name,
             last_name=pass_proposal.PI.Last_Name,
