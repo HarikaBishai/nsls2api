@@ -32,6 +32,8 @@ from nsls2api.infrastructure.logging import (
     redact_api_keys,
 )
 
+_SERVICE_NAME = "nsls2api"
+
 # (connect, read) seconds for each Loki push.
 _LOKI_TIMEOUT = (5.0, 10.0)
 
@@ -214,18 +216,17 @@ def loki_handler() -> logging.Handler:
     if not (settings.loki_url and secret):
         return logging.NullHandler()
 
+    # The standard label set of the NSLS-II Loki how-to; the level stays a field of
+    # each JSON line (``| json | level="ERROR"``) rather than a label.
     labels = {
-        "job": settings.loki_job,
-        # Same value as job, so apps sharing the tenant can all be found by service_name.
-        "service_name": settings.loki_job,
-        "environment": settings.loki_environment,
+        "service_name": _SERVICE_NAME,
+        "deployment_environment_name": settings.loki_environment,
         "host": settings.loki_host or socket.gethostname(),
     }
     secret_forms = _secret_forms(settings)
     handler = SerializedLokiHandler(
         url=settings.loki_url,
         labels={k: v for k, v in labels.items() if v},
-        label_keys=["level"],
         additional_headers={"loki-push-secret": secret},
         default_formatter=RedactingLokiFormatter(secret_forms),
         enable_self_errors=True,

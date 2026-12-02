@@ -70,7 +70,6 @@ class Settings(BaseSettings):
     # (see nsls2api.infrastructure.loki)
     loki_url: str = ""
     loki_push_secret: SecretStr = SecretStr("")
-    loki_job: str = "nsls2api"
     loki_environment: str = ""
     loki_host: str = ""
 

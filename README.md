@@ -118,9 +118,11 @@ unset for local development.
 | --- | --- | --- |
 | `LOKI_URL` | (empty) | Loki push URL |
 | `LOKI_PUSH_SECRET` | (empty) | Value of the `loki-push-secret` header |
-| `LOKI_JOB` | `nsls2api` | `job` and `service_name` labels |
-| `LOKI_ENVIRONMENT` | (empty) | `environment` label, e.g. `production` or `development` |
+| `LOKI_ENVIRONMENT` | (empty) | `deployment_environment_name` label, e.g. `production` or `development` |
 | `LOKI_HOST` | the hostname | `host` label |
+
+Streams also carry `service_name="nsls2api"`, which is set in the code. The level is a field in each JSON line, not a
+label: query it with `{service_name="nsls2api"} | json | level="ERROR"`.
 
 ### Code Style
 

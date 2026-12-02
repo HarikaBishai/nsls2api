@@ -88,7 +88,6 @@ def loki_env(monkeypatch):
     monkeypatch.setattr(requests, "Session", recording_session)
     monkeypatch.setenv("LOKI_URL", URL)
     monkeypatch.setenv("LOKI_PUSH_SECRET", "s3cret")
-    monkeypatch.setenv("LOKI_JOB", "nsls2api")
     monkeypatch.setenv("LOKI_ENVIRONMENT", "test")
     monkeypatch.setenv("LOKI_HOST", "api-test.nsls2.bnl.gov")
     # Credentials that are not shaped like an API key (see test_credentials_...).
@@ -151,6 +150,23 @@ def test_access_log_is_not_pushed_to_loki(configured):
     handler._send()
 
     assert recorder.requests == []
+
+
+def test_streams_carry_the_standard_labels_and_level_stays_in_the_line(configured):
+    handler, recorder = configured
+    logging.getLogger("uvicorn.error").error("boom")
+    logging.getLogger("uvicorn.error").warning("careful")
+    handler._send()
+
+    streams = recorder.streams()
+    assert [s["stream"] for s in streams] == [
+        {
+            "service_name": "nsls2api",
+            "deployment_environment_name": "test",
+            "host": "api-test.nsls2.bnl.gov",
+        }
+    ]
+    assert [line["level"] for line in recorder.lines()] == ["ERROR", "WARNING"]
 
 
 @pytest.mark.parametrize("level", [logging.WARNING, logging.ERROR, logging.CRITICAL])
