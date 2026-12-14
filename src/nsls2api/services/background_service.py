@@ -7,6 +7,7 @@ import bson
 from nsls2api.infrastructure.logging import logger
 from nsls2api.models.jobs import BackgroundJob, JobActions, JobStatus, JobSyncParameters
 from nsls2api.services import sync_service
+from nsls2api.services.username_removal_service import RemovalSummary
 
 
 async def create_background_job(
@@ -69,6 +70,71 @@ async def complete_job(
     return job
 
 
+async def record_removals(job_id: bson.ObjectId, summary: RemovalSummary) -> None:
+    if summary.held:
+        logger.warning(
+            f"Job {job_id} holds {summary.due} username removals; an admin releases"
+            f" them with POST /v1/jobs/{job_id}/release-removals"
+        )
+    await BackgroundJob.get_pymongo_collection().update_one(
+        {"_id": job_id},
+        {
+            "$set": {
+                "removals_due": summary.due,
+                "removal_causes": summary.causes,
+                "removal_proposals": summary.proposals,
+                "removals_held": summary.held,
+            }
+        },
+    )
+
+
+class ReleaseError(Exception):
+    pass
+
+
+async def release_removals(job_id: bson.ObjectId, released_by: str) -> BackgroundJob:
+    """Release a job's held removals: queue the same sync again, allowed to remove.
+
+    The new job applies what is true when it runs, not what the held job saw.
+    Raises LookupError if there is no such job, and ReleaseError if it holds no
+    removals or they have been released already.
+    """
+    job = await job_by_id(job_id)
+    if job is None:
+        raise LookupError(f"No job with ID {job_id} found.")
+    if not job.removals_held:
+        raise ReleaseError(f"Job {job_id} holds no removals.")
+
+    claimed = await BackgroundJob.get_pymongo_collection().update_one(
+        {"_id": job_id, "removals_held": True, "removals_released_by": None},
+        {
+            "$set": {
+                "removals_released_by": released_by,
+                "removals_released_at": datetime.datetime.now(),
+            }
+        },
+    )
+    if claimed.modified_count != 1:
+        raise ReleaseError(f"The removals of job {job_id} were released already.")
+
+    parameters = job.sync_parameters.model_copy(update={"allow_removals": True})
+    try:
+        release_job = await create_background_job(job.action, parameters)
+    except Exception:
+        # Leave the removals held and releasable, not marked released with no job.
+        await BackgroundJob.get_pymongo_collection().update_one(
+            {"_id": job_id, "removals_released_by": released_by},
+            {"$set": {"removals_released_by": None, "removals_released_at": None}},
+        )
+        raise
+    await BackgroundJob.get_pymongo_collection().update_one(
+        {"_id": job_id}, {"$set": {"removals_release_job": str(release_job.id)}}
+    )
+    logger.info(f"Removals held by job {job_id} released; queued job {release_job.id}.")
+    return release_job
+
+
 async def job_by_id(job_id: bson.ObjectId) -> BackgroundJob | None:
     return await BackgroundJob.find_one(BackgroundJob.id == job_id)
 
@@ -124,16 +190,22 @@ async def worker_function():
                     logger.info(
                         f"Processing job {job.id} to synchronize proposal {job.sync_parameters.proposal_id} for the {job.sync_parameters.facility} facility (from {job.sync_parameters.sync_source})."
                     )
-                    await sync_service.worker_synchronize_proposal_from_pass(
-                        job.sync_parameters.proposal_id, job.sync_parameters.facility
+                    summary = await sync_service.worker_synchronize_proposal_from_pass(
+                        job.sync_parameters.proposal_id,
+                        job.sync_parameters.facility,
+                        allow_removals=job.sync_parameters.allow_removals,
                     )
+                    await record_removals(job.id, summary)
                 case JobActions.synchronize_proposals_for_cycle:
                     logger.info(
                         f"Processing job {job.id} to synchronize proposals for the {job.sync_parameters.facility} facility's cycle {job.sync_parameters.cycle} (from {job.sync_parameters.sync_source})."
                     )
-                    await sync_service.worker_synchronize_proposals_for_cycle_from_pass(
-                        job.sync_parameters.cycle, job.sync_parameters.facility
+                    summary = await sync_service.worker_synchronize_proposals_for_cycle_from_pass(
+                        job.sync_parameters.cycle,
+                        job.sync_parameters.facility,
+                        allow_removals=job.sync_parameters.allow_removals,
                     )
+                    await record_removals(job.id, summary)
                 case JobActions.synchronize_proposal_types:
                     logger.info(
                         f"Processing job {job.id} to synchronize proposal types for the {job.sync_parameters.facility} facility (from {job.sync_parameters.sync_source})."

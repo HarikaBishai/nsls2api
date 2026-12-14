@@ -1,4 +1,6 @@
+import contextlib
 import datetime
+from collections.abc import AsyncIterator
 
 from beanie import UpdateResponse
 from beanie.operators import AddToSet, Set
@@ -25,6 +27,7 @@ from nsls2api.services import (
     pass_service,
     proposal_service,
     user_lookup_service,
+    username_removal_service,
 )
 
 
@@ -261,6 +264,8 @@ async def synchronize_proposal_from_pass(
     directory lookup keeps the username stored for the same BNL ID; a
     not-found result clears it.
     Empty IDs and the TBD and IDK placeholders are not looked up or matched.
+    Inside a sync job, usernames taken off the proposal count towards the job's
+    removal limit; in enforce mode they may be held back (username_removal_service).
 
     :param proposal_id: The PASS proposal ID to synchronize.
     :type proposal_id: str
@@ -273,9 +278,8 @@ async def synchronize_proposal_from_pass(
     saf_list = []
 
     current_proposal = await Proposal.find_one(Proposal.proposal_id == str(proposal_id))
-    stored_users = _stored_users_by_bnl_id(
-        current_proposal.users if current_proposal is not None else None
-    )
+    stored_list = current_proposal.users if current_proposal is not None else None
+    stored_users = _stored_users_by_bnl_id(stored_list)
 
     try:
         pass_proposal: PassProposal = await pass_service.get_proposal(
@@ -358,6 +362,8 @@ async def synchronize_proposal_from_pass(
         )
         user_list.append(pi_info)
 
+    users_written = username_removal_service.users_to_write(stored_list, user_list)
+
     data_session = proposal_service.generate_data_session_for_proposal(proposal_id)
 
     proposal = Proposal(
@@ -368,7 +374,7 @@ async def synchronize_proposal_from_pass(
         type=pass_proposal.Proposal_Type_Description,
         instruments=list(set(beamline_list)),
         safs=saf_list,
-        users=user_list,
+        users=users_written,
         last_updated=datetime.datetime.now(),
     )
 
@@ -381,7 +387,7 @@ async def synchronize_proposal_from_pass(
                 Proposal.type: pass_proposal.Proposal_Type_Description,
                 Proposal.instruments: beamline_list,
                 Proposal.safs: saf_list,
-                Proposal.users: user_list,
+                Proposal.users: users_written,
                 Proposal.last_updated: datetime.datetime.now(),
             }
         ),
@@ -389,6 +395,19 @@ async def synchronize_proposal_from_pass(
         response_type=UpdateResponse.UPDATE_RESULT,
     )
     logger.debug(f"Response: {response}")
+    username_removal_service.record(
+        str(proposal_id), stored_list, user_list, users_written
+    )
+
+
+@contextlib.asynccontextmanager
+async def _sync_job(
+    allow_removals: bool = False,
+) -> AsyncIterator[username_removal_service.JobRemovals]:
+    """One sync job: each person looked up once, and the limit on removals."""
+    with user_lookup_service.lookup_cache():
+        async with username_removal_service.removal_limit(allow_removals) as job:
+            yield job
 
 
 async def update_proposals_with_cycle(
@@ -427,25 +446,30 @@ async def update_proposals_with_cycle(
 
 
 async def worker_synchronize_proposal_from_pass(
-    proposal_id: str, facility: FacilityName = FacilityName.nsls2
-) -> None:
+    proposal_id: str,
+    facility: FacilityName = FacilityName.nsls2,
+    allow_removals: bool = False,
+) -> username_removal_service.RemovalSummary:
     start_time = datetime.datetime.now()
 
-    with user_lookup_service.lookup_cache():
+    async with _sync_job(allow_removals) as job:
         await synchronize_proposal_from_pass(proposal_id, facility)
 
     time_taken = datetime.datetime.now() - start_time
     logger.info(
         f"Proposal {proposal_id} synchronized in {time_taken.total_seconds():,.0f} seconds"
     )
+    return job.summary()
 
 
 async def worker_synchronize_proposals_for_cycle_from_pass(
-    cycle: str, facility_name: FacilityName = FacilityName.nsls2
-) -> None:
+    cycle: str,
+    facility_name: FacilityName = FacilityName.nsls2,
+    allow_removals: bool = False,
+) -> username_removal_service.RemovalSummary:
     start_time = datetime.datetime.now()
 
-    with user_lookup_service.lookup_cache():
+    async with _sync_job(allow_removals) as job:
         cycle_year = await facility_service.cycle_year(
             cycle, facility_name=facility_name
         )
@@ -482,6 +506,7 @@ async def worker_synchronize_proposals_for_cycle_from_pass(
     logger.info(
         f"Proposals for the {cycle} cycle synchronized in {time_taken.total_seconds():,.0f} seconds"
     )
+    return job.summary()
 
 
 async def worker_update_proposal_to_cycle_mapping(

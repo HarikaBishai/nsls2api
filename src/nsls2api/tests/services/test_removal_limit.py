@@ -1,0 +1,568 @@
+import asyncio
+import logging
+from unittest.mock import AsyncMock
+
+import pytest
+
+from nsls2api.infrastructure.config import get_settings
+from nsls2api.models.jobs import (
+    BackgroundJob,
+    JobActions,
+    JobStatus,
+    JobSyncParameters,
+)
+from nsls2api.models.proposals import Proposal, User
+from nsls2api.models.user_lookup import UsernameLookupResult, UsernameLookupStatus
+from nsls2api.services import (
+    background_service,
+    bnlpeople_service,
+    facility_service,
+    pass_service,
+    proposal_service,
+    sync_service,
+    username_removal_service,
+)
+from nsls2api.services.username_removal_service import (
+    OVER_LIMIT,
+    RemovalSummary,
+    hold_removals,
+    removals,
+    removed_usernames,
+)
+from nsls2api.tests.services.helpers import (
+    APP_LOGGER,
+    PROPOSAL_ID,
+    mock_pass,
+    pass_person,
+    store_proposal,
+    stored_user,
+)
+
+FOUND = UsernameLookupStatus.FOUND
+NOT_FOUND = UsernameLookupStatus.NOT_FOUND
+
+ALICE = stored_user("50001", "a@example.org", "alice")
+BOB = stored_user("50002", "b@example.org", "bob")
+CAROL = stored_user("50003", "c@example.org", "carol")
+
+
+def user(bnl_id, username, email=None):
+    return User(
+        bnl_id=bnl_id, email=email or f"{bnl_id}@example.org", username=username
+    )
+
+
+# What counts as a removal
+
+
+def test_removed_usernames():
+    stored = [ALICE, BOB, CAROL, user("50005", "Erin")]
+    new = [
+        ALICE,
+        user("50002", None),  # not found: cleared
+        # CAROL: no longer in PASS
+        user("50004", "dave"),  # new person: not a removal
+        user("50005", "erin"),  # case only: not a removal
+    ]
+    assert removed_usernames(stored, new) == {"bob", "carol"}
+
+
+def test_a_changed_username_removes_the_old_one():
+    assert removed_usernames([ALICE], [user("50001", "alice2")]) == {"alice"}
+
+
+def test_each_removal_has_its_cause():
+    stored = [ALICE, BOB, CAROL, user(None, "dan"), user("TBD", "eve")]
+    new = [
+        user("50001", None),
+        user("50002", "bob2"),
+        user("tbd", None),  # a placeholder is never the same person
+    ]
+    assert removals(stored, new) == {
+        "alice": "cleared",
+        "bob": "changed",
+        "carol": "left_proposal",
+        "dan": "left_proposal",
+        "eve": "left_proposal",
+    }
+
+
+def test_no_stored_proposal_removes_nothing():
+    assert removed_usernames(None, [ALICE]) == set()
+
+
+def test_hold_removals_puts_back_every_removed_username():
+    stored = [ALICE, BOB, CAROL, user("50006", "frank")]
+    new = [
+        ALICE,
+        user("50002", None, "new-b@example.org"),
+        user("50004", "dave"),
+        user("50006", "frank2"),
+    ]
+
+    held = hold_removals(stored, new)
+
+    assert [(u.bnl_id, u.username, u.email) for u in held] == [
+        ("50001", "alice", "a@example.org"),
+        ("50002", "bob", "new-b@example.org"),  # other fields from PASS
+        ("50004", "dave", "50004@example.org"),
+        ("50006", "frank", "50006@example.org"),  # the change waits too
+        ("50003", "carol", "c@example.org"),  # kept on the proposal
+    ]
+    assert removed_usernames(stored, held) == set()
+    assert [u.username for u in new] == ["alice", None, "dave", "frank2"]
+
+
+# The sync, in each mode
+
+
+async def setup_two_removals(monkeypatch):
+    """Stored alice, bob and carol; PASS lists alice, bob (not found) and dave."""
+    await store_proposal([ALICE, BOB, CAROL])
+    pi = pass_person("50001", "a@example.org")
+    mock_pass(
+        monkeypatch,
+        [
+            pi,
+            pass_person("50002", "b@example.org"),
+            pass_person("50004", "d@example.org"),
+        ],
+        pi,
+    )
+    answers = {
+        "50001": UsernameLookupResult(FOUND, "alice"),
+        "50002": UsernameLookupResult(NOT_FOUND),
+        "50004": UsernameLookupResult(FOUND, "dave"),
+    }
+    monkeypatch.setattr(
+        bnlpeople_service,
+        "get_username_by_id",
+        AsyncMock(side_effect=lambda bnl_id: answers[bnl_id]),
+    )
+
+
+def use_limit(monkeypatch, limit, mode):
+    monkeypatch.setattr(get_settings(), "username_removal_limit", limit)
+    monkeypatch.setattr(get_settings(), "username_removal_limit_mode", mode)
+
+
+async def stored_usernames():
+    proposal = await proposal_service.proposal_by_id(PROPOSAL_ID)
+    return sorted((u.bnl_id, u.username) for u in proposal.users)
+
+
+# bob is cleared and carol left the proposal.
+TWO = "due 2 on 1 proposals (cleared 1, left_proposal 1, changed 0)"
+TWO_CAUSES = {"cleared": 1, "left_proposal": 1, "changed": 0}
+
+ALL_WRITTEN = [("50001", "alice"), ("50002", None), ("50004", "dave")]
+ALL_HELD = [("50001", "alice"), ("50002", "bob"), ("50003", "carol"), ("50004", "dave")]
+
+
+def removal_lines(caplog):
+    return [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.getMessage().startswith("Username removals")
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("limit", [2, 1, 0])
+async def test_log_mode_writes_every_removal(monkeypatch, caplog, limit):
+    use_limit(monkeypatch, limit, "log")
+    await setup_two_removals(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=APP_LOGGER):
+        summary = await sync_service.worker_synchronize_proposal_from_pass(PROPOSAL_ID)
+
+    assert await stored_usernames() == ALL_WRITTEN
+    assert summary == RemovalSummary(2, TWO_CAUSES, {PROPOSAL_ID: 2}, False)
+    counts = f"{TWO}, limit {limit}, mode log"
+    expected = [(logging.INFO, f"Username removals for job: {counts}, written")]
+    if limit < 2:
+        expected.append((logging.WARNING, f"{OVER_LIMIT}: {counts}, written"))
+    assert removal_lines(caplog) == expected
+
+
+@pytest.mark.anyio
+async def test_enforce_mode_at_the_limit_writes_the_removals(monkeypatch, caplog):
+    use_limit(monkeypatch, 2, "enforce")
+    await setup_two_removals(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=APP_LOGGER):
+        summary = await sync_service.worker_synchronize_proposal_from_pass(PROPOSAL_ID)
+
+    assert await stored_usernames() == ALL_WRITTEN
+    assert summary == RemovalSummary(2, TWO_CAUSES, {PROPOSAL_ID: 2}, False)
+    assert removal_lines(caplog) == [
+        (
+            logging.INFO,
+            f"Username removals for job: {TWO}, limit 2, mode enforce, written",
+        )
+    ]
+
+
+@pytest.mark.anyio
+async def test_enforce_mode_over_the_limit_holds_the_removals(monkeypatch, caplog):
+    use_limit(monkeypatch, 1, "enforce")
+    await setup_two_removals(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=APP_LOGGER):
+        summary = await sync_service.worker_synchronize_proposal_from_pass(PROPOSAL_ID)
+
+    # Everything else is written: dave is added and the title updated.
+    assert await stored_usernames() == ALL_HELD
+    proposal = await proposal_service.proposal_by_id(PROPOSAL_ID)
+    assert proposal.title == "Test proposal"
+    assert summary == RemovalSummary(2, TWO_CAUSES, {PROPOSAL_ID: 2}, True)
+    counts = f"{TWO}, limit 1, mode enforce"
+    assert removal_lines(caplog) == [
+        (logging.INFO, f"Username removals for job: {counts}, held"),
+        (logging.WARNING, f"{OVER_LIMIT}: {counts}, held"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_allowed_removals_are_written_over_the_limit(monkeypatch, caplog):
+    use_limit(monkeypatch, 0, "enforce")
+    await setup_two_removals(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=APP_LOGGER):
+        summary = await sync_service.worker_synchronize_proposal_from_pass(
+            PROPOSAL_ID, allow_removals=True
+        )
+
+    assert await stored_usernames() == ALL_WRITTEN
+    assert summary == RemovalSummary(2, TWO_CAUSES, {PROPOSAL_ID: 2}, False)
+    assert removal_lines(caplog) == [
+        (
+            logging.INFO,
+            f"Username removals for job: {TWO}, limit 0, mode enforce, allowed",
+        )
+    ]
+
+
+@pytest.mark.anyio
+async def test_enforce_mode_writes_nothing_removed_when_the_job_fails(
+    monkeypatch, caplog
+):
+    use_limit(monkeypatch, 50, "enforce")
+    await setup_two_removals(monkeypatch)
+
+    with (
+        caplog.at_level(logging.INFO, logger=APP_LOGGER),
+        pytest.raises(RuntimeError),
+    ):
+        async with sync_service._sync_job():
+            await sync_service.synchronize_proposal_from_pass(PROPOSAL_ID)
+            raise RuntimeError("PASS went away")
+
+    assert await stored_usernames() == ALL_HELD
+    assert removal_lines(caplog) == [
+        (
+            logging.INFO,
+            f"Username removals for job: {TWO}, limit 50, mode enforce, failed",
+        )
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["log", "enforce"])
+async def test_a_failed_job_over_the_limit_warns_only_if_it_wrote(
+    monkeypatch, caplog, mode
+):
+    use_limit(monkeypatch, 1, mode)
+    await setup_two_removals(monkeypatch)
+
+    with (
+        caplog.at_level(logging.INFO, logger=APP_LOGGER),
+        pytest.raises(RuntimeError),
+    ):
+        async with sync_service._sync_job():
+            await sync_service.synchronize_proposal_from_pass(PROPOSAL_ID)
+            raise RuntimeError("PASS went away")
+
+    counts = f"{TWO}, limit 1, mode {mode}"
+    expected = [(logging.INFO, f"Username removals for job: {counts}, failed")]
+    if mode == "log":
+        # The removals up to the failure were written.
+        assert await stored_usernames() == ALL_WRITTEN
+        expected.append((logging.WARNING, f"{OVER_LIMIT}: {counts}, failed"))
+    else:
+        assert await stored_usernames() == ALL_HELD
+    assert removal_lines(caplog) == expected
+
+
+@pytest.mark.anyio
+async def test_enforce_mode_skips_a_proposal_changed_during_the_job(
+    monkeypatch, caplog
+):
+    use_limit(monkeypatch, 50, "enforce")
+    await setup_two_removals(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=APP_LOGGER):
+        async with sync_service._sync_job():
+            await sync_service.synchronize_proposal_from_pass(PROPOSAL_ID)
+            proposal = await proposal_service.proposal_by_id(PROPOSAL_ID)
+            proposal.users.append(user("50009", "zed"))
+            await proposal.save()
+
+    assert await stored_usernames() == sorted([*ALL_HELD, ("50009", "zed")])
+    assert (
+        logging.WARNING,
+        (
+            "Username removals for job not written on 1 proposals that changed"
+            " during the job; the next sync finds them again"
+        ),
+    ) in removal_lines(caplog)
+
+
+async def run_cycle_job(monkeypatch, proposal_ids):
+    monkeypatch.setattr(facility_service, "cycle_year", AsyncMock(return_value="2026"))
+    monkeypatch.setattr(
+        proposal_service,
+        "fetch_proposals_for_cycle",
+        AsyncMock(return_value=proposal_ids),
+    )
+    monkeypatch.setattr(
+        pass_service, "get_commissioning_proposals_by_year", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(sync_service, "update_proposals_with_cycle", AsyncMock())
+    return await sync_service.worker_synchronize_proposals_for_cycle_from_pass("2026-3")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["log", "enforce"])
+async def test_a_proposal_synced_twice_counts_once(monkeypatch, mode):
+    use_limit(monkeypatch, 50, mode)
+    await setup_two_removals(monkeypatch)
+
+    summary = await run_cycle_job(monkeypatch, [PROPOSAL_ID, PROPOSAL_ID])
+
+    assert summary == RemovalSummary(2, TWO_CAUSES, {PROPOSAL_ID: 2}, False)
+    assert await stored_usernames() == ALL_WRITTEN
+
+
+@pytest.mark.anyio
+async def test_enforce_mode_drops_a_removal_the_next_sync_no_longer_finds(
+    monkeypatch,
+):
+    use_limit(monkeypatch, 50, "enforce")
+    await store_proposal([ALICE, BOB])
+    pi = pass_person("50001", "a@example.org")
+    mock_pass(monkeypatch, [pi, pass_person("50002", "b@example.org")], pi)
+    answers = iter(
+        [
+            UsernameLookupResult(FOUND, "alice"),
+            UsernameLookupResult(NOT_FOUND),
+            UsernameLookupResult(FOUND, "alice"),
+            UsernameLookupResult(FOUND, "bob"),
+        ]
+    )
+    monkeypatch.setattr(
+        bnlpeople_service,
+        "get_username_by_id",
+        AsyncMock(side_effect=lambda bnl_id: next(answers)),
+    )
+    # Two jobs' worth of answers in one: each sync of the proposal asks again.
+    monkeypatch.setattr(
+        sync_service.user_lookup_service, "lookup_cache", _no_lookup_cache
+    )
+
+    summary = await run_cycle_job(monkeypatch, [PROPOSAL_ID, PROPOSAL_ID])
+
+    assert summary == RemovalSummary(0, dict.fromkeys(TWO_CAUSES, 0), {}, False)
+    assert await stored_usernames() == [("50001", "alice"), ("50002", "bob")]
+
+
+class _no_lookup_cache:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.mark.anyio
+async def test_cycle_job_counts_removals_across_proposals(monkeypatch, caplog):
+    use_limit(monkeypatch, 3, "enforce")
+    await setup_two_removals(monkeypatch)
+    await Proposal(
+        proposal_id="999777", data_session="pass-999777", users=[ALICE, BOB, CAROL]
+    ).insert()
+
+    with caplog.at_level(logging.INFO, logger=APP_LOGGER):
+        summary = await run_cycle_job(monkeypatch, [PROPOSAL_ID, "999777"])
+
+    assert summary == RemovalSummary(
+        4,
+        {"cleared": 2, "left_proposal": 2, "changed": 0},
+        {PROPOSAL_ID: 2, "999777": 2},
+        True,
+    )
+    assert await stored_usernames() == ALL_HELD
+    messages = [m for _, m in removal_lines(caplog)]
+    assert messages[0].endswith(
+        "due 4 on 2 proposals (cleared 2, left_proposal 2, changed 0), limit 3,"
+        " mode enforce, held"
+    )
+    # Counts only: no usernames, life numbers or proposal IDs.
+    for m in [r.getMessage() for r in caplog.records if "removals" in r.getMessage()]:
+        for secret in ["alice", "bob", "carol", "5000", PROPOSAL_ID, "999777"]:
+            assert secret not in m
+
+
+@pytest.mark.anyio
+async def test_outside_a_job_the_sync_writes_as_before(monkeypatch):
+    use_limit(monkeypatch, 0, "enforce")
+    await setup_two_removals(monkeypatch)
+
+    await sync_service.synchronize_proposal_from_pass(PROPOSAL_ID)
+
+    assert await stored_usernames() == ALL_WRITTEN
+
+
+# The job record and the release
+
+
+async def held_job(action=JobActions.synchronize_proposal) -> BackgroundJob:
+    job = BackgroundJob(
+        action=action,
+        sync_parameters=JobSyncParameters(proposal_id=PROPOSAL_ID, facility="nsls2"),
+        processing_status=JobStatus.success,
+        is_finished=True,
+    )
+    await job.save()
+    await background_service.record_removals(
+        job.id, RemovalSummary(812, {"cleared": 812}, {PROPOSAL_ID: 812}, True)
+    )
+    return job
+
+
+@pytest.mark.anyio
+async def test_release_queues_the_same_sync_with_removals_allowed():
+    job = await held_job()
+
+    release = await background_service.release_removals(job.id, "admin1")
+
+    assert release.action == JobActions.synchronize_proposal
+    assert release.processing_status == JobStatus.awaiting
+    assert release.sync_parameters.proposal_id == PROPOSAL_ID
+    assert release.sync_parameters.allow_removals is True
+    held = await background_service.job_by_id(job.id)
+    assert held.removals_due == 812
+    assert held.removal_causes == {"cleared": 812}
+    assert held.removal_proposals == {PROPOSAL_ID: 812}
+    assert held.removals_released_by == "admin1"
+    assert held.removals_released_at is not None
+    assert held.removals_release_job == str(release.id)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("held", [True, False])
+async def test_a_held_job_logs_how_to_release_it(caplog, held):
+    job = BackgroundJob(action=JobActions.synchronize_proposal)
+    await job.save()
+
+    with caplog.at_level(logging.INFO, logger=APP_LOGGER):
+        await background_service.record_removals(
+            job.id, RemovalSummary(812, {"cleared": 812}, {PROPOSAL_ID: 812}, held)
+        )
+
+    lines = [
+        (r.levelno, r.getMessage()) for r in caplog.records if "holds" in r.getMessage()
+    ]
+    expected = (
+        f"Job {job.id} holds 812 username removals; an admin releases them with"
+        f" POST /v1/jobs/{job.id}/release-removals"
+    )
+    assert lines == ([(logging.WARNING, expected)] if held else [])
+
+
+@pytest.mark.anyio
+async def test_removals_are_released_once():
+    job = await held_job()
+    await background_service.release_removals(job.id, "admin1")
+
+    with pytest.raises(background_service.ReleaseError):
+        await background_service.release_removals(job.id, "admin2")
+
+    assert (await background_service.job_by_id(job.id)).removals_released_by == "admin1"
+    assert (
+        await BackgroundJob.find(BackgroundJob.action == "synchronize_proposal").count()
+        == 2
+    )
+
+
+@pytest.mark.anyio
+async def test_a_release_that_cannot_queue_its_job_leaves_the_removals_releasable(
+    monkeypatch,
+):
+    job = await held_job()
+    monkeypatch.setattr(
+        background_service,
+        "create_background_job",
+        AsyncMock(side_effect=RuntimeError("database went away")),
+    )
+
+    with pytest.raises(RuntimeError):
+        await background_service.release_removals(job.id, "admin1")
+
+    held = await background_service.job_by_id(job.id)
+    assert held.removals_held is True
+    assert held.removals_released_by is None
+    assert held.removals_released_at is None
+    monkeypatch.undo()
+    release = await background_service.release_removals(job.id, "admin2")
+    assert release.sync_parameters.allow_removals is True
+    assert (await background_service.job_by_id(job.id)).removals_released_by == "admin2"
+
+
+@pytest.mark.anyio
+async def test_a_job_that_held_nothing_cannot_be_released():
+    job = BackgroundJob(action=JobActions.synchronize_proposal)
+    await job.save()
+
+    with pytest.raises(background_service.ReleaseError):
+        await background_service.release_removals(job.id, "admin1")
+
+
+@pytest.mark.anyio
+async def test_the_job_worker_passes_the_release_on_and_records_the_counts(
+    monkeypatch,
+):
+    job = BackgroundJob(
+        action=JobActions.synchronize_proposal,
+        sync_parameters=JobSyncParameters(
+            proposal_id=PROPOSAL_ID, facility="nsls2", allow_removals=True
+        ),
+    )
+    await job.save()
+    worker = AsyncMock(
+        return_value=RemovalSummary(3, {"changed": 3}, {PROPOSAL_ID: 3}, False)
+    )
+    monkeypatch.setattr(sync_service, "worker_synchronize_proposal_from_pass", worker)
+    monkeypatch.setattr(
+        background_service,
+        "pending_jobs",
+        AsyncMock(side_effect=[[job], asyncio.CancelledError()]),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await background_service.worker_function()
+
+    worker.assert_awaited_once_with(PROPOSAL_ID, "nsls2", allow_removals=True)
+    done = await background_service.job_by_id(job.id)
+    assert done.processing_status == JobStatus.success
+    assert (
+        done.removals_due,
+        done.removal_causes,
+        done.removal_proposals,
+        done.removals_held,
+    ) == (3, {"changed": 3}, {PROPOSAL_ID: 3}, False)
+
+
+def test_the_alert_text_is_fixed():
+    # The alert rule matches this text.
+    assert username_removal_service.OVER_LIMIT == "Username removals over limit for job"

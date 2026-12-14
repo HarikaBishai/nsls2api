@@ -81,6 +81,12 @@ class Settings(BaseSettings):
     # then, so a slow lookup service must not hold it up. A timeout is graph_failed.
     user_lookup_compare_timeout: float = Field(default=10.0, gt=0)
 
+    # Usernames a sync job may take off proposals (see nsls2api.services.sync_service).
+    # In "log" mode a job over the limit only warns; in "enforce" mode it holds the
+    # removals back until an admin releases them.
+    username_removal_limit: int = Field(default=50, ge=0)
+    username_removal_limit_mode: Literal["log", "enforce"] = "log"
+
     # Graph lookup service client (see nsls2api.services.graph_lookup_service)
     graph_lookup_socket: str = "/run/nsls2api-graph-lookup/lookup.sock"
     graph_lookup_timeout: float = Field(default=60.0, gt=0)

@@ -41,6 +41,8 @@ class JobSyncParameters(pydantic.BaseModel):
     proposal_type_id: str | None = None
     beamline: str | None = None
     sync_source: JobSyncSource | None = JobSyncSource.PASS
+    # Set only by the release of held removals, never by the sync routes.
+    allow_removals: bool = False
 
 
 class BackgroundJob(beanie.Document):
@@ -54,6 +56,14 @@ class BackgroundJob(beanie.Document):
     action: str
     sync_parameters: JobSyncParameters | None = None
     log_message: str | None = None
+    # Usernames the job found to take off proposals, and on which proposals.
+    removals_due: int | None = None
+    removal_causes: dict[str, int] | None = None
+    removal_proposals: dict[str, int] | None = None
+    removals_held: bool = False
+    removals_released_by: str | None = None
+    removals_released_at: datetime.datetime | None = None
+    removals_release_job: str | None = None
 
     class Settings:
         name = "jobs"

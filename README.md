@@ -182,6 +182,51 @@ asks both sources once for each person (IDs that differ only in case are one per
 and logs nothing else. Each comparison also asks BNL People, so use `--concurrency 4` or less when replaying more
 than one cycle.
 
+### Username removal limit
+
+A removal is a username stored on a proposal that a sync would no longer write there. Its cause is `cleared` (the
+lookup no longer finds it), `left_proposal` (PASS no longer lists the person) or `changed` (the person's username is
+now a different one); a username that changes only in case is not a removal. Each sync job (one proposal, or one
+cycle with its commissioning proposals) counts its removals, once per proposal and username.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `USERNAME_REMOVAL_LIMIT` | `50` | Removals a sync job may make before it warns (`log`) or holds them back (`enforce`) |
+| `USERNAME_REMOVAL_LIMIT_MODE` | `log` | `log`: write every removal, warn above the limit. `enforce`: hold them back above the limit |
+
+In `enforce` mode a job writes everything else at once and leaves the removed usernames in place. When it ends, it
+writes the removals if there are no more than the limit; a proposal that changed in the meantime is skipped, and the
+next sync finds its removals again. With more than the limit, the job holds them all back and sets `removals_held` on
+its job record, next to `removals_due`, `removal_causes` and `removal_proposals` (proposal ID and count). If the job
+fails, no removal is written, and a job over the limit logs no warning, as there is nothing to release.
+
+Holding back a `changed` removal keeps the old username in place of the new one, so the new username is written only
+once the removals are released (or a later job is within the limit). That keeps the person's access as it was, but
+means a genuine username change waits for the release.
+
+A job that holds removals logs its ID and how to release them, as a WARNING:
+`Job <id> holds <n> username removals; an admin releases them with POST /v1/jobs/<id>/release-removals`.
+
+An admin releases held removals with `POST /v1/jobs/{job_id}/release-removals`. This queues the same sync again with
+removals allowed, so it writes what is true when it runs; the held job records who released it, when, and the new
+job's ID. Job records expire after 7 days; after that the next scheduled sync holds the removals again. If the new
+job cannot be queued, the held job is left releasable.
+
+Before releasing, check the causes. Many `cleared` usually means a lookup is wrongly answering "not found": fix that
+first, because the release writes every removal it finds then, those included. `left_proposal` and `changed` are
+ordinary changes in PASS and the directory.
+
+Every job logs one INFO line, with counts only: `Username removals for job: due <n> on <n> proposals (cleared <n>,
+left_proposal <n>, changed <n>), limit <n>, mode <log|enforce>, <outcome>`, where the outcome is `written`, `held`,
+`allowed` (a release) or `failed`. Above the limit (except in a release) it also logs a WARNING with the same counts
+that starts with `Username removals over limit for job`; alert on that text. For the removals per job by cause, which
+separate ordinary PASS changes from usernames a lookup no longer finds:
+
+```logql
+{service_name="nsls2api"} |= "Username removals for job: due"
+  | regexp "due (?P<due>\\d+) on (?P<proposals>\\d+) proposals \\(cleared (?P<cleared>\\d+), left_proposal (?P<left_proposal>\\d+), changed (?P<changed>\\d+)\\)"
+```
+
 ### Code Style
 
 This project uses `ruff` to format the code - in order to run the formatter simply type:
