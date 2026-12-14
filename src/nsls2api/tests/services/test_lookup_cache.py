@@ -74,6 +74,35 @@ async def test_cycle_job_looks_up_each_person_once(monkeypatch):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("service", "name"),
+    [
+        (facility_service, "cycle_year"),
+        (proposal_service, "fetch_proposals_for_cycle"),
+    ],
+    ids=["cycle_year", "fetch_proposals_for_cycle"],
+)
+async def test_cycle_job_that_fails_early_still_logs_its_counts(
+    monkeypatch, caplog, service, name
+):
+    monkeypatch.setattr(facility_service, "cycle_year", AsyncMock(return_value="2026"))
+    monkeypatch.setattr(
+        proposal_service, "fetch_proposals_for_cycle", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(service, name, AsyncMock(side_effect=RuntimeError("down")))
+
+    with (
+        caplog.at_level(logging.INFO, logger=APP_LOGGER),
+        pytest.raises(RuntimeError),
+    ):
+        await sync_service.worker_synchronize_proposals_for_cycle_from_pass("2026-3")
+
+    assert summaries(caplog) == [
+        "Username lookups for job: asked 0 (found 0, not_found 0, failed 0), reused 0"
+    ]
+
+
+@pytest.mark.anyio
 async def test_each_job_looks_up_again(monkeypatch):
     person = pass_person(LIFE_NUMBER, "one@example.org")
     mock_pass(monkeypatch, [person], person)

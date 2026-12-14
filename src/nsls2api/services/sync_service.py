@@ -445,16 +445,18 @@ async def worker_synchronize_proposals_for_cycle_from_pass(
 ) -> None:
     start_time = datetime.datetime.now()
 
-    cycle_year = await facility_service.cycle_year(cycle, facility_name=facility_name)
-
-    proposals = await proposal_service.fetch_proposals_for_cycle(
-        cycle, facility_name=facility_name
-    )
-    logger.info(
-        f"Synchronizing {len(proposals)} proposals for facility {facility_name} in {cycle} cycle."
-    )
-
     with user_lookup_service.lookup_cache():
+        cycle_year = await facility_service.cycle_year(
+            cycle, facility_name=facility_name
+        )
+
+        proposals = await proposal_service.fetch_proposals_for_cycle(
+            cycle, facility_name=facility_name
+        )
+        logger.info(
+            f"Synchronizing {len(proposals)} proposals for facility {facility_name} in {cycle} cycle."
+        )
+
         for proposal_id in proposals:
             logger.info(f"Synchronizing proposal {proposal_id}.")
             await synchronize_proposal_from_pass(proposal_id, facility_name)
@@ -473,8 +475,8 @@ async def worker_synchronize_proposals_for_cycle_from_pass(
                 str(proposal.Proposal_ID), facility_name
             )
 
-    # Now update the cycle information for each proposal
-    await update_proposals_with_cycle(cycle, facility_name=facility_name)
+        # Now update the cycle information for each proposal
+        await update_proposals_with_cycle(cycle, facility_name=facility_name)
 
     time_taken = datetime.datetime.now() - start_time
     logger.info(
