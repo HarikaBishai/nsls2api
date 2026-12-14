@@ -131,6 +131,11 @@ Graph lookup service (`nsls2api-graph-lookup/`, which runs on the API host and a
 There is no automatic fallback between the two. A lookup that fails, from either source, keeps the stored
 username; only a "not found" answer can clear it.
 
+Within one sync job (one proposal, or one cycle with its commissioning proposals) each person is looked up once,
+and the answer, a failed one too, is used for the rest of the job; the next job asks again. At the end of the job
+one INFO line gives the counts, with no identifiers:
+`Username lookups for job: asked <n> (found <n>, not_found <n>, failed <n>), reused <n>`.
+
 | Variable | Default | Description |
 | --- | --- | --- |
 | `USER_LOOKUP_SOURCE` | `bnl_people` | `bnl_people` or `graph_lookup` |
@@ -140,9 +145,10 @@ username; only a "not found" answer can clear it.
 | `GRAPH_LOOKUP_TIMEOUT` | `60` | Seconds for one whole lookup, including the wait for a free slot; a timeout is a failed lookup |
 | `GRAPH_LOOKUP_MAX_CONCURRENCY` | `8` | Lookups sent to the service at once, per process |
 
-With the comparison on, each lookup in a sync asks both sources at once and waits for both, so it takes as long as
-the slower of BNL People and the Graph side, which `USER_LOOKUP_COMPARE_TIMEOUT` caps. If the lookup service is slow
-or hangs, every lookup in the sync takes up to that long; BNL People's answer is still the one used.
+With the comparison on, each person's lookup in a sync job asks both sources at once and waits for both, so it takes
+as long as the slower of BNL People and the Graph side, which `USER_LOOKUP_COMPARE_TIMEOUT` caps. If the lookup
+service is slow or hangs, every person's lookup in the job takes up to that long; BNL People's answer is still the
+one used.
 
 The outcomes are `same`, `same_except_case` (the usernames differ only in case; the sync stores the username as
 given, so a switch of source would still change the stored one), `different`, `graph_only`, `people_only`,
@@ -164,10 +170,11 @@ The Prometheus counter `nsls2api_user_lookup_comparisons_total` (same labels) is
 runs several uvicorn workers without Prometheus multiprocess mode, so a `/metrics` scrape sees one worker's counter,
 which also starts again at zero when that worker restarts. Use it for trends only.
 
-The log lines count **lookups, not people**: a person on several proposals is counted once for each, and again at
-every sync. That suits questions such as how often a Graph lookup fails. To count **people**, for example how many
-would get a different username, use the script below. A sync of a whole cycle writes thousands of these lines, so
-check the expected volume before turning comparison on where syncs are frequent or large.
+The log lines count **people per sync job, not distinct people**: a person is counted once in each job, so again at
+every sync and in every cycle they have proposals in. That suits questions such as how often a Graph lookup fails. To
+count **distinct people**, for example how many would get a different username, use the script below. A sync of a
+whole cycle writes a line for each person in it, so check the expected volume before turning comparison on where syncs
+are frequent or large.
 
 To compare the two sources for stored proposals without waiting for syncs, run
 `python scripts/compare_user_lookups.py --cycle <name>` (or `--recent N`, `--proposal ID`) where the API runs. It

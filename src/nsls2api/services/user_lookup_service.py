@@ -4,11 +4,16 @@
 lookup service. There is no automatic fallback from one to the other. With
 ``USER_LOOKUP_COMPARE`` set and BNL People in charge, the Graph lookup service is
 asked as well and the outcome is counted, but its answer is not used.
+
+Inside ``lookup_cache()``, which the sync jobs open, each person is looked up
+once and the answer, failed or not, is reused for the rest of the job.
 """
 
 import asyncio
 import collections
-from collections.abc import Iterable
+import contextlib
+import contextvars
+from collections.abc import Iterable, Iterator
 from typing import NamedTuple
 
 from prometheus_client import Counter
@@ -141,9 +146,59 @@ async def compare_many(
     return counts
 
 
+class _JobCache:
+    def __init__(self) -> None:
+        self.answers: dict[str, UsernameLookupResult] = {}
+        self.reused = 0
+
+
+_job_cache: contextvars.ContextVar[_JobCache | None] = contextvars.ContextVar(
+    "username_lookup_job_cache", default=None
+)
+
+
+@contextlib.contextmanager
+def lookup_cache() -> Iterator[None]:
+    """Look up each person once until the block ends, then log the counts.
+
+    Opening it inside an open one keeps the outer cache.
+    """
+    if _job_cache.get() is not None:
+        yield
+        return
+    cache = _JobCache()
+    token = _job_cache.set(cache)
+    try:
+        yield
+    finally:
+        _job_cache.reset(token)
+        statuses = collections.Counter(r.status for r in cache.answers.values())
+        logger.info(
+            f"Username lookups for job: asked {len(cache.answers)} "
+            f"(found {statuses[_FOUND]}, "
+            f"not_found {statuses[UsernameLookupStatus.NOT_FOUND]}, "
+            f"failed {statuses[_FAILED]}), reused {cache.reused}"
+        )
+
+
 async def get_username_by_id(bnl_id: str | None) -> UsernameLookupResult:
-    settings = get_settings()
     lookup_id = normalize_lookup_id(bnl_id)
+    cache = _job_cache.get()
+    if cache is None or lookup_id is None:
+        return await _ask_source(lookup_id)
+
+    # IDs that differ only in case are one person, as when the sync matches stored users.
+    key = lookup_id.casefold()
+    if key in cache.answers:
+        cache.reused += 1
+        return cache.answers[key]
+    result = await _ask_source(lookup_id)
+    cache.answers[key] = result
+    return result
+
+
+async def _ask_source(lookup_id: str | None) -> UsernameLookupResult:
+    settings = get_settings()
 
     if settings.user_lookup_source == "graph_lookup":
         return await graph_lookup_service.get_username_by_id(lookup_id)

@@ -431,7 +431,8 @@ async def worker_synchronize_proposal_from_pass(
 ) -> None:
     start_time = datetime.datetime.now()
 
-    await synchronize_proposal_from_pass(proposal_id, facility)
+    with user_lookup_service.lookup_cache():
+        await synchronize_proposal_from_pass(proposal_id, facility)
 
     time_taken = datetime.datetime.now() - start_time
     logger.info(
@@ -453,21 +454,24 @@ async def worker_synchronize_proposals_for_cycle_from_pass(
         f"Synchronizing {len(proposals)} proposals for facility {facility_name} in {cycle} cycle."
     )
 
-    for proposal_id in proposals:
-        logger.info(f"Synchronizing proposal {proposal_id}.")
-        await synchronize_proposal_from_pass(proposal_id, facility_name)
+    with user_lookup_service.lookup_cache():
+        for proposal_id in proposals:
+            logger.info(f"Synchronizing proposal {proposal_id}.")
+            await synchronize_proposal_from_pass(proposal_id, facility_name)
 
-    commissioning_proposals: list[
-        PassProposal
-    ] = await pass_service.get_commissioning_proposals_by_year(
-        cycle_year, facility_name=facility_name
-    )
-    logger.info(
-        f"Synchronizing {len(proposals)} commissioning proposals for the year {cycle_year}."
-    )
-    for proposal in commissioning_proposals:
-        logger.info(f"Synchronizing commissioning proposal {proposal.Proposal_ID}.")
-        await synchronize_proposal_from_pass(str(proposal.Proposal_ID), facility_name)
+        commissioning_proposals: list[
+            PassProposal
+        ] = await pass_service.get_commissioning_proposals_by_year(
+            cycle_year, facility_name=facility_name
+        )
+        logger.info(
+            f"Synchronizing {len(commissioning_proposals)} commissioning proposals for the year {cycle_year}."
+        )
+        for proposal in commissioning_proposals:
+            logger.info(f"Synchronizing commissioning proposal {proposal.Proposal_ID}.")
+            await synchronize_proposal_from_pass(
+                str(proposal.Proposal_ID), facility_name
+            )
 
     # Now update the cycle information for each proposal
     await update_proposals_with_cycle(cycle, facility_name=facility_name)
