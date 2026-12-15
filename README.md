@@ -210,10 +210,13 @@ means a genuine username change waits for the release.
 A job that holds removals logs its ID and how to release them, as a WARNING:
 `Job <id> holds <n> username removals; an admin releases them with POST /v1/jobs/<id>/release-removals`.
 
-An admin releases held removals with `POST /v1/jobs/{job_id}/release-removals`. This queues the same sync again with
-removals allowed, so it writes what is true when it runs; the held job records who released it, when, and the new
-job's ID. Job records expire after 7 days; after that the next scheduled sync holds the removals again. If the new
-job cannot be queued, the held job is left releasable.
+An admin releases held removals with `POST /v1/jobs/{job_id}/release-removals`, once the job has finished. This queues
+the same sync again with removals allowed, so it writes what is true when it runs; the held job records who released
+it, when, and the new job's ID. That ID is reserved before the job is queued: if queueing fails, the next release of
+the same job queues it with that ID, so a job is never released twice. The record keeps the admin who released it; the
+log line `Removals held by job <id> released by <admin>; queued job <id>` names them too, adding
+`, completed by <admin>` when a later attempt queued the job. Job records expire after 7 days; after that
+the next scheduled sync holds the removals again.
 
 Before releasing, check the causes. Many `cleared` usually means a lookup is wrongly answering "not found": fix that
 first, because the release writes every removal it finds then, those included. `left_proposal` and `changed` are

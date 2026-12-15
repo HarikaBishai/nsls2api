@@ -4,6 +4,7 @@ import random
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import bson
 import pytest
 from pymongo.errors import AutoReconnect
 
@@ -408,6 +409,52 @@ async def test_a_proposal_changed_by_another_sync_is_synced_again(monkeypatch, c
 
 
 @pytest.mark.anyio
+async def test_a_proposal_created_by_another_sync_is_not_overwritten(monkeypatch):
+    use_limit(monkeypatch, 0, "enforce")
+    pi = pass_person("50001", "a@example.org")
+    mock_pass(monkeypatch, [pi], pi)
+    pass_proposal = pass_service.get_proposal.return_value
+
+    async def another_sync_creates_it_first(proposal_id, facility_name):
+        if pass_service.get_proposal.await_count == 1:
+            await store_proposal([ALICE, user("50004", "dave")])
+        return pass_proposal
+
+    monkeypatch.setattr(
+        pass_service,
+        "get_proposal",
+        AsyncMock(side_effect=another_sync_creates_it_first),
+    )
+    monkeypatch.setattr(
+        bnlpeople_service,
+        "get_username_by_id",
+        AsyncMock(return_value=UsernameLookupResult(FOUND, "alice")),
+    )
+
+    summary = await sync_service.worker_synchronize_proposal_from_pass(PROPOSAL_ID)
+
+    # The second attempt compares with the created proposal: dave is held, not lost.
+    assert pass_service.get_proposal.await_count == 2
+    assert await stored_usernames() == [("50001", "alice"), ("50004", "dave")]
+    assert summary.due == 1 and summary.held
+    assert await Proposal.find(Proposal.proposal_id == PROPOSAL_ID).count() == 1
+
+
+@pytest.mark.anyio
+async def test_a_new_proposal_is_created_with_every_field(monkeypatch):
+    await setup_two_removals(monkeypatch)
+    await Proposal.find(Proposal.proposal_id == PROPOSAL_ID).delete()
+
+    await sync_service.synchronize_proposal_from_pass(PROPOSAL_ID)
+
+    proposal = await proposal_service.proposal_by_id(PROPOSAL_ID)
+    assert proposal.title == "Test proposal"
+    assert proposal.data_session == f"pass-{PROPOSAL_ID}"
+    assert proposal.pass_type_id == "123"
+    assert await stored_usernames() == ALL_WRITTEN
+
+
+@pytest.mark.anyio
 async def test_a_proposal_that_keeps_changing_fails_the_sync(monkeypatch):
     await store_proposal([ALICE])
     pi = pass_person("50001", "a@example.org")
@@ -607,11 +654,15 @@ async def held_job(action=JobActions.synchronize_proposal) -> BackgroundJob:
 
 
 @pytest.mark.anyio
-async def test_release_queues_the_same_sync_with_removals_allowed():
+async def test_release_queues_the_same_sync_with_removals_allowed(caplog):
     job = await held_job()
 
-    release = await background_service.release_removals(job.id, "admin1")
+    with caplog.at_level(logging.INFO, logger=APP_LOGGER):
+        release = await background_service.release_removals(job.id, "admin1")
 
+    assert (
+        f"Removals held by job {job.id} released by admin1; queued job {release.id}."
+    ) in caplog.messages
     assert release.action == JobActions.synchronize_proposal
     assert release.processing_status == JobStatus.awaiting
     assert release.sync_parameters.proposal_id == PROPOSAL_ID
@@ -662,45 +713,57 @@ async def test_removals_are_released_once():
 
 
 @pytest.mark.anyio
-async def test_a_release_that_cannot_queue_its_job_leaves_the_removals_releasable(
-    monkeypatch,
+@pytest.mark.parametrize(
+    "failure",
+    [RuntimeError("database went away"), asyncio.CancelledError()],
+    ids=["error", "cancelled"],
+)
+async def test_a_release_that_did_not_queue_its_job_is_completed_by_the_next(
+    monkeypatch, caplog, failure
 ):
     job = await held_job()
+    queue = background_service._queue_release
     monkeypatch.setattr(
-        background_service,
-        "create_background_job",
-        AsyncMock(side_effect=RuntimeError("database went away")),
+        background_service, "_queue_release", AsyncMock(side_effect=failure)
     )
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(type(failure)):
         await background_service.release_removals(job.id, "admin1")
 
+    # Claimed, with the new job's ID reserved, but no job queued yet.
     held = await background_service.job_by_id(job.id)
-    assert held.removals_held is True
-    assert held.removals_released_by is None
-    assert held.removals_released_at is None
-    monkeypatch.undo()
-    release = await background_service.release_removals(job.id, "admin2")
+    assert held.removals_released_by == "admin1"
+    reserved = held.removals_release_job
+    assert await background_service.job_by_id(bson.ObjectId(reserved)) is None
+
+    monkeypatch.setattr(background_service, "_queue_release", queue)
+    with caplog.at_level(logging.INFO, logger=APP_LOGGER):
+        release = await background_service.release_removals(job.id, "admin2")
+
+    assert str(release.id) == reserved
+    # The record keeps who decided the release; the log also says who completed it.
+    assert (await background_service.job_by_id(job.id)).removals_released_by == "admin1"
+    assert (
+        f"Removals held by job {job.id} released by admin1, completed by admin2;"
+        f" queued job {reserved}."
+    ) in caplog.messages
     assert release.sync_parameters.allow_removals is True
-    assert (await background_service.job_by_id(job.id)).removals_released_by == "admin2"
+    with pytest.raises(background_service.ReleaseError, match="released already"):
+        await background_service.release_removals(job.id, "admin2")
+    assert await BackgroundJob.find(BackgroundJob.id == release.id).count() == 1
 
 
 @pytest.mark.anyio
-async def test_a_release_cancelled_while_queueing_leaves_the_removals_releasable(
-    monkeypatch,
-):
+async def test_an_unfinished_job_cannot_be_released():
     job = await held_job()
-    monkeypatch.setattr(
-        background_service,
-        "create_background_job",
-        AsyncMock(side_effect=asyncio.CancelledError()),
+    await BackgroundJob.get_pymongo_collection().update_one(
+        {"_id": job.id}, {"$set": {"is_finished": False}}
     )
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(background_service.ReleaseError, match="not finished"):
         await background_service.release_removals(job.id, "admin1")
 
-    held = await background_service.job_by_id(job.id)
-    assert held.removals_released_by is None
+    assert (await background_service.job_by_id(job.id)).removals_released_by is None
 
 
 @pytest.mark.anyio

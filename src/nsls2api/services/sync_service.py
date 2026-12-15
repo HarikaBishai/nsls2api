@@ -3,6 +3,7 @@ import datetime
 from collections.abc import AsyncIterator
 
 from beanie import UpdateResponse
+from beanie.odm.utils.encoder import Encoder
 from beanie.operators import AddToSet, Set
 
 from nsls2api.api.models.facility_model import FacilityName
@@ -420,11 +421,19 @@ async def _synchronize_proposal_once(
         Proposal.last_updated: datetime.datetime.now(),
     }
     if stored_raw is None:
-        response = await Proposal.find_one(
-            Proposal.proposal_id == str(proposal_id)
-        ).upsert(
-            Set(fields), on_insert=proposal, response_type=UpdateResponse.UPDATE_RESULT
+        # Insert only: if another sync created the proposal since it was read, change
+        # nothing and sync again, so its users are compared like any stored ones.
+        response = await Proposal.get_pymongo_collection().update_one(
+            {"proposal_id": str(proposal_id)},
+            {
+                "$setOnInsert": Encoder(
+                    exclude={"id", "revision_id"}, to_db=True
+                ).encode(proposal)
+            },
+            upsert=True,
         )
+        if response.upserted_id is None:
+            return False
     else:
         response = await Proposal.find_one(
             {"_id": stored_raw["_id"], "users": stored_raw.get("users")}

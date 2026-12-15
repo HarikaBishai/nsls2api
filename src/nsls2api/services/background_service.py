@@ -3,6 +3,7 @@ import datetime
 import traceback
 
 import bson
+from pymongo.errors import DuplicateKeyError
 
 from nsls2api.infrastructure.logging import logger
 from nsls2api.models.jobs import BackgroundJob, JobActions, JobStatus, JobSyncParameters
@@ -97,41 +98,70 @@ async def release_removals(job_id: bson.ObjectId, released_by: str) -> Backgroun
     """Release a job's held removals: queue the same sync again, allowed to remove.
 
     The new job applies what is true when it runs, not what the held job saw.
-    Raises LookupError if there is no such job, and ReleaseError if it holds no
-    removals or they have been released already.
+    Only a finished job can be released, so its completion cannot overwrite the
+    release. The claim reserves the new job's ID in the same write, so a release
+    whose job was not queued (an error, a cancellation) is completed by the next
+    attempt, with that ID: never a second job. Raises LookupError if there is no
+    such job, and ReleaseError if it is not finished, holds no removals, or they
+    have been released already.
     """
     job = await job_by_id(job_id)
     if job is None:
         raise LookupError(f"No job with ID {job_id} found.")
     if not job.removals_held:
         raise ReleaseError(f"Job {job_id} holds no removals.")
+    if not job.is_finished:
+        raise ReleaseError(f"Job {job_id} has not finished yet.")
 
-    claimed = await BackgroundJob.get_pymongo_collection().update_one(
-        {"_id": job_id, "removals_held": True, "removals_released_by": None},
+    collection = BackgroundJob.get_pymongo_collection()
+    release_id = bson.ObjectId()
+    claimed = await collection.update_one(
+        {
+            "_id": job_id,
+            "is_finished": True,
+            "removals_held": True,
+            "removals_release_job": None,
+        },
         {
             "$set": {
                 "removals_released_by": released_by,
                 "removals_released_at": datetime.datetime.now(),
+                "removals_release_job": str(release_id),
             }
         },
     )
     if claimed.modified_count != 1:
-        raise ReleaseError(f"The removals of job {job_id} were released already.")
+        job = await job_by_id(job_id)
+        if job is None or job.removals_release_job is None:
+            raise ReleaseError(f"Job {job_id} could not be released; try again.")
+        release_id = bson.ObjectId(job.removals_release_job)
+        if await job_by_id(release_id) is not None:
+            raise ReleaseError(f"The removals of job {job_id} were released already.")
+        # An earlier release reserved this ID but did not queue its job.
 
-    parameters = job.sync_parameters.model_copy(update={"allow_removals": True})
     try:
-        release_job = await create_background_job(job.action, parameters)
-    except (Exception, asyncio.CancelledError):
-        # Leave the removals held and releasable, not marked released with no job.
-        await BackgroundJob.get_pymongo_collection().update_one(
-            {"_id": job_id, "removals_released_by": released_by},
-            {"$set": {"removals_released_by": None, "removals_released_at": None}},
-        )
-        raise
-    await BackgroundJob.get_pymongo_collection().update_one(
-        {"_id": job_id}, {"$set": {"removals_release_job": str(release_job.id)}}
+        release_job = await _queue_release(job, release_id)
+    except DuplicateKeyError:
+        raise ReleaseError(
+            f"The removals of job {job_id} were released already."
+        ) from None
+    # The admin who claimed the release decided it; a retry only completes it.
+    by = f"released by {job.removals_released_by or released_by}"
+    if claimed.modified_count != 1:
+        by += f", completed by {released_by}"
+    logger.info(f"Removals held by job {job_id} {by}; queued job {release_job.id}.")
+    return release_job
+
+
+async def _queue_release(
+    job: BackgroundJob, release_id: bson.ObjectId
+) -> BackgroundJob:
+    release_job = BackgroundJob(
+        id=release_id,
+        action=job.action,
+        sync_parameters=job.sync_parameters.model_copy(update={"allow_removals": True}),
     )
-    logger.info(f"Removals held by job {job_id} released; queued job {release_job.id}.")
+    await release_job.insert()
     return release_job
 
 

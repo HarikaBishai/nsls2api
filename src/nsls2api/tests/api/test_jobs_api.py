@@ -12,6 +12,7 @@ async def held_job() -> BackgroundJob:
     job = BackgroundJob(
         action=JobActions.synchronize_proposals_for_cycle,
         sync_parameters=JobSyncParameters(cycle="2026-3", facility="nsls2"),
+        is_finished=True,
     )
     await job.save()
     await background_service.record_removals(
@@ -69,6 +70,16 @@ async def test_only_admins_release(api_key, key):
 @pytest.mark.parametrize("job_id", [str(bson.ObjectId()), "not-an-id"])
 async def test_release_of_an_unknown_job_is_not_found(admin_api_key, job_id):
     assert (await release(job_id, admin_api_key["key"])).status_code == 404
+
+
+@pytest.mark.anyio
+async def test_an_unfinished_job_is_a_conflict(admin_api_key):
+    job = await held_job()
+    await BackgroundJob.get_pymongo_collection().update_one(
+        {"_id": job.id}, {"$set": {"is_finished": False}}
+    )
+
+    assert (await release(job.id, admin_api_key["key"])).status_code == 409
 
 
 @pytest.mark.anyio
