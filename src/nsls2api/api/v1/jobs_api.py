@@ -1,10 +1,12 @@
+from typing import Annotated
 
 import bson
 import fastapi
 from fastapi import Depends, Request
 
 from nsls2api.api.models.facility_model import FacilityName
-from nsls2api.infrastructure.security import get_current_user
+from nsls2api.infrastructure.security import get_current_user, validate_admin_role
+from nsls2api.models.apikeys import ApiUser
 from nsls2api.models.jobs import (
     BackgroundJob,
     JobActions,
@@ -36,6 +38,44 @@ async def check_job_status(request: Request, job_id: str):
         )
     else:
         return job.processing_status
+
+
+@router.post(
+    "/jobs/{job_id}/release-removals",
+    include_in_schema=SYNC_ROUTES_IN_SCHEMA,
+    tags=["sync"],
+)
+async def release_removals(
+    job_id: str,
+    admin_user: Annotated[ApiUser, Depends(validate_admin_role)],
+) -> BackgroundJob:
+    """
+    Release the username removals a sync job held back for being over the limit.
+
+    Queues the same sync again with removals allowed, so it applies what is true
+    when it runs. Admins only.
+
+    :param job_id: The ID of the job that held the removals.
+    :return: The new sync job.
+    """
+    if not bson.ObjectId.is_valid(job_id):
+        raise fastapi.HTTPException(
+            status_code=fastapi.status.HTTP_404_NOT_FOUND,
+            detail=f"Job {job_id} not found",
+        )
+    try:
+        return await background_service.release_removals(
+            bson.ObjectId(job_id), admin_user.username
+        )
+    except LookupError:
+        raise fastapi.HTTPException(
+            status_code=fastapi.status.HTTP_404_NOT_FOUND,
+            detail=f"Job {job_id} not found",
+        ) from None
+    except background_service.ReleaseError as error:
+        raise fastapi.HTTPException(
+            status_code=fastapi.status.HTTP_409_CONFLICT, detail=str(error)
+        ) from None
 
 
 @router.get(
