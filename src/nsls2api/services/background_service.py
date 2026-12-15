@@ -3,6 +3,7 @@ import datetime
 import traceback
 
 import bson
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from nsls2api.infrastructure.logging import logger
@@ -39,7 +40,7 @@ async def start_job(job_id: bson.ObjectId) -> BackgroundJob | None:
     Every application worker polls the same queue; only the one whose claim
     succeeds runs the job. Returns None if the job is no longer awaiting.
     """
-    claimed = await BackgroundJob.get_pymongo_collection().update_one(
+    claimed = await BackgroundJob.get_pymongo_collection().find_one_and_update(
         {"_id": job_id, "processing_status": JobStatus.awaiting},
         {
             "$set": {
@@ -47,12 +48,15 @@ async def start_job(job_id: bson.ObjectId) -> BackgroundJob | None:
                 "started_date": datetime.datetime.now(),
             }
         },
+        return_document=ReturnDocument.AFTER,
     )
-    if claimed.modified_count != 1:
+    if claimed is None:
         if await job_by_id(job_id) is None:
             raise Exception(f"No job with ID {job_id} found.")
         return None
-    return await job_by_id(job_id)
+    # The claimed job itself: a separate read could fail after the claim and
+    # leave the job processing, but never run.
+    return BackgroundJob.model_validate(claimed)
 
 
 async def complete_job(

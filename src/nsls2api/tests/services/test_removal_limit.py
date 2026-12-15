@@ -893,6 +893,25 @@ async def test_only_one_worker_can_start_a_job():
 
 
 @pytest.mark.anyio
+async def test_a_claimed_job_is_returned_without_another_read(monkeypatch):
+    job = BackgroundJob(action=JobActions.synchronize_proposal)
+    await job.save()
+    monkeypatch.setattr(
+        background_service,
+        "job_by_id",
+        AsyncMock(side_effect=AutoReconnect("database went away")),
+    )
+
+    started = await background_service.start_job(job.id)
+
+    # Claimed and returned, so the worker runs it rather than leaving it processing.
+    assert started.id == job.id
+    assert started.action == JobActions.synchronize_proposal
+    assert started.processing_status == JobStatus.processing
+    assert started.started_date is not None
+
+
+@pytest.mark.anyio
 async def test_adding_a_cycle_keeps_users_another_sync_wrote(monkeypatch):
     await store_proposal([ALICE])
     monkeypatch.setattr(
