@@ -74,7 +74,8 @@ async def test_sync_from_graph_keeps_usernames_when_socket_is_missing(
     ("handler", "expected"),
     [
         (answer(200, {"username": "updated"}), "updated"),
-        (answer(404, {"error": "not_found"}), None),
+        # A first "not found" keeps the stored username (username_miss_service).
+        (answer(404, {"error": "not_found"}), "existing"),
     ],
 )
 async def test_sync_from_graph_uses_its_answer(monkeypatch, handler, expected):
