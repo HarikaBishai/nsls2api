@@ -20,6 +20,9 @@ import datetime
 from collections.abc import AsyncIterator
 from typing import NamedTuple
 
+from pydantic import ValidationError
+from pymongo.errors import PyMongoError
+
 from nsls2api.infrastructure.config import get_settings
 from nsls2api.infrastructure.logging import logger
 from nsls2api.models.proposals import Proposal, User
@@ -128,15 +131,26 @@ def hold_removals(stored: list[User] | None, new: list[User]) -> list[User]:
     """
     held = [u.model_copy() for u in new]
     removed = removed_usernames(stored, new)
+    stored_names = {u.username.casefold() for u in stored or [] if u.username}
     for old in stored or []:
         if not old.username or old.username.casefold() not in removed:
             continue
         same_person = _same_person(held, old)
-        if same_person is not None:
+        # Replace only an empty or new username: one that is also stored must stay.
+        if same_person is not None and (
+            not same_person.username
+            or same_person.username.casefold() not in stored_names
+        ):
             same_person.username = old.username
         else:
             held.append(old.model_copy())
         removed.discard(old.username.casefold())
+    # Whatever the matching did, a held list must not remove a stored username.
+    kept = {u.username.casefold() for u in held if u.username}
+    for old in stored or []:
+        if old.username and old.username.casefold() not in kept:
+            held.append(old.model_copy())
+            kept.add(old.username.casefold())
     return held
 
 
@@ -170,30 +184,49 @@ def record(
         job.pending[proposal_id] = _PendingRemoval(written, new)
 
 
-async def _apply(job: JobRemovals) -> int:
-    """Write the held removals; return how many proposals changed in the meantime."""
-    changed = 0
+class _Unwritten(NamedTuple):
+    changed: int
+    failed: int
+    errors: set[str]
+
+
+async def _apply(job: JobRemovals) -> _Unwritten:
+    """Write the held removals, proposal by proposal.
+
+    A proposal that changed in the meantime, or whose read or write fails (a
+    database error, or stored users that no longer parse), is skipped rather
+    than failing the job: every removal written is within the
+    limit, and the next sync finds the skipped ones again. So a job that fails
+    has written no removals.
+    """
+    changed = failed = 0
+    errors: set[str] = set()
     collection = Proposal.get_pymongo_collection()
     for proposal_id, pending in job.pending.items():
-        current = await collection.find_one({"proposal_id": proposal_id})
-        if (
-            current is None
-            or [User(**u) for u in current.get("users") or []] != pending.written
-        ):
-            changed += 1
+        try:
+            current = await collection.find_one({"proposal_id": proposal_id})
+            if (
+                current is None
+                or [User(**u) for u in current.get("users") or []] != pending.written
+            ):
+                changed += 1
+                continue
+            result = await collection.update_one(
+                {"_id": current["_id"], "users": current["users"]},
+                {
+                    "$set": {
+                        "users": [u.model_dump() for u in pending.full],
+                        "last_updated": datetime.datetime.now(),
+                    }
+                },
+            )
+        except (PyMongoError, ValidationError) as error:
+            failed += 1
+            errors.add(type(error).__name__)
             continue
-        result = await collection.update_one(
-            {"_id": current["_id"], "users": current["users"]},
-            {
-                "$set": {
-                    "users": [u.model_dump() for u in pending.full],
-                    "last_updated": datetime.datetime.now(),
-                }
-            },
-        )
         if result.modified_count != 1:
             changed += 1
-    return changed
+    return _Unwritten(changed, failed, errors)
 
 
 @contextlib.asynccontextmanager
@@ -219,13 +252,21 @@ async def removal_limit(allow: bool = False) -> AsyncIterator[JobRemovals]:
             job.held = True
             outcome = "held"
         else:
-            changed = await _apply(job)
+            unwritten = await _apply(job)
             outcome = "written"
-            if changed:
+            if unwritten.changed or unwritten.failed:
+                errors = ", ".join(sorted(unwritten.errors)) or "none"
                 logger.warning(
-                    f"Username removals for job not written on {changed} proposals"
-                    " that changed during the job; the next sync finds them again"
+                    "Username removals for job not written on"
+                    f" {unwritten.changed + unwritten.failed} proposals"
+                    f" ({unwritten.changed} changed during the job,"
+                    f" {unwritten.failed} failed to write: {errors});"
+                    " the next sync finds them again"
                 )
+    except Exception as error:
+        # For the job record: what the job counted before it failed.
+        error.removal_summary = job.summary()
+        raise
     finally:
         _job_removals.reset(token)
         summary = job.summary()

@@ -121,7 +121,7 @@ async def release_removals(job_id: bson.ObjectId, released_by: str) -> Backgroun
     parameters = job.sync_parameters.model_copy(update={"allow_removals": True})
     try:
         release_job = await create_background_job(job.action, parameters)
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         # Leave the removals held and releasable, not marked released with no job.
         await BackgroundJob.get_pymongo_collection().update_one(
             {"_id": job_id, "removals_released_by": released_by},
@@ -226,4 +226,15 @@ async def worker_function():
         except Exception as e:
             logger.exception(f"Error processing job {job.id} for {job.action}: {e}")
             error_message = traceback.format_exc()
+            # A sync that failed partway still records the removals it counted.
+            summary = getattr(e, "removal_summary", None)
+            if summary is not None:
+                try:
+                    await record_removals(job.id, summary._replace(held=False))
+                except Exception as record_error:
+                    # The job must still be completed, and the worker keep running.
+                    logger.error(
+                        f"Could not record the removals of failed job {job.id}:"
+                        f" {record_error!r}"
+                    )
             await complete_job(job.id, JobStatus.failed, error_message)

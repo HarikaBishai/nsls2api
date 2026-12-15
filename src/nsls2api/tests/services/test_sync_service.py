@@ -1,4 +1,5 @@
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
@@ -438,8 +439,14 @@ async def test_pass_failure_leaves_stored_users_untouched(monkeypatch):
 @pytest.mark.anyio
 async def test_unexpected_stored_proposal_read_error_stops_sync(monkeypatch):
     await store_proposal([stored_user("50001", "one@example.org", "existing")])
+    collection = Proposal.get_pymongo_collection()
     monkeypatch.setattr(
-        Proposal, "find_one", AsyncMock(side_effect=RuntimeError("db error"))
+        Proposal,
+        "get_pymongo_collection",
+        lambda *args: SimpleNamespace(
+            find_one=AsyncMock(side_effect=RuntimeError("db error")),
+            update_one=collection.update_one,
+        ),
     )
     pass_lookup = AsyncMock()
     monkeypatch.setattr(pass_service, "get_proposal", pass_lookup)

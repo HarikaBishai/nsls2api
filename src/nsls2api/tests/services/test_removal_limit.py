@@ -1,8 +1,11 @@
 import asyncio
 import logging
+import random
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from pymongo.errors import AutoReconnect
 
 from nsls2api.infrastructure.config import get_settings
 from nsls2api.models.jobs import (
@@ -111,6 +114,41 @@ def test_hold_removals_puts_back_every_removed_username():
     ]
     assert removed_usernames(stored, held) == set()
     assert [u.username for u in new] == ["alice", None, "dave", "frank2"]
+
+
+@pytest.mark.parametrize(
+    ("stored", "new"),
+    [
+        # Two stored usernames for one ID: holding "later" must not drop "existing".
+        (
+            [user("50001", "existing"), user("50001", "later")],
+            [user("50001", "existing")],
+        ),
+        # The new username of one person is the stored username of another.
+        ([user("50001", "alice"), user("50002", "bob")], [user("50001", "bob")]),
+    ],
+)
+def test_hold_removals_never_drops_a_stored_username(stored, new):
+    held = hold_removals(stored, new)
+
+    assert removed_usernames(stored, held) == set()
+    assert {u.username for u in held} >= {u.username for u in new if u.username}
+
+
+def test_hold_removals_never_removes_anything_on_random_lists():
+    rng = random.Random(486488)
+    ids = ["50001", "50002", "50003", "TBD", None]
+    names = ["alice", "Alice", "bob", "carol", None]
+
+    def people():
+        return [
+            user(rng.choice(ids), rng.choice(names)) for _ in range(rng.randint(0, 5))
+        ]
+
+    for _ in range(2000):
+        stored, new = people(), people()
+        held = hold_removals(stored, new)
+        assert removed_usernames(stored, held) == set(), (stored, new, held)
 
 
 # The sync, in each mode
@@ -295,6 +333,21 @@ async def test_a_failed_job_over_the_limit_warns_only_if_it_wrote(
 
 
 @pytest.mark.anyio
+async def test_a_failed_job_carries_what_it_counted(monkeypatch):
+    use_limit(monkeypatch, 50, "log")
+    await setup_two_removals(monkeypatch)
+
+    with pytest.raises(RuntimeError) as failure:
+        async with sync_service._sync_job():
+            await sync_service.synchronize_proposal_from_pass(PROPOSAL_ID)
+            raise RuntimeError("PASS went away")
+
+    assert failure.value.removal_summary == RemovalSummary(
+        2, TWO_CAUSES, {PROPOSAL_ID: 2}, False
+    )
+
+
+@pytest.mark.anyio
 async def test_enforce_mode_skips_a_proposal_changed_during_the_job(
     monkeypatch, caplog
 ):
@@ -312,10 +365,123 @@ async def test_enforce_mode_skips_a_proposal_changed_during_the_job(
     assert (
         logging.WARNING,
         (
-            "Username removals for job not written on 1 proposals that changed"
-            " during the job; the next sync finds them again"
+            "Username removals for job not written on 1 proposals (1 changed during"
+            " the job, 0 failed to write: none); the next sync finds them again"
         ),
     ) in removal_lines(caplog)
+
+
+@pytest.mark.anyio
+async def test_a_proposal_changed_by_another_sync_is_synced_again(monkeypatch, caplog):
+    use_limit(monkeypatch, 0, "enforce")
+    await store_proposal([ALICE])
+    pi = pass_person("50001", "a@example.org")
+    mock_pass(monkeypatch, [pi], pi)
+    pass_proposal = pass_service.get_proposal.return_value
+
+    async def another_sync_writes_first(proposal_id, facility_name):
+        if pass_service.get_proposal.await_count == 1:
+            proposal = await proposal_service.proposal_by_id(PROPOSAL_ID)
+            proposal.users.append(user("50004", "dave"))
+            await proposal.save()
+        return pass_proposal
+
+    monkeypatch.setattr(
+        pass_service,
+        "get_proposal",
+        AsyncMock(side_effect=another_sync_writes_first),
+    )
+    monkeypatch.setattr(
+        bnlpeople_service,
+        "get_username_by_id",
+        AsyncMock(return_value=UsernameLookupResult(FOUND, "alice")),
+    )
+
+    with caplog.at_level(logging.INFO, logger=APP_LOGGER):
+        summary = await sync_service.worker_synchronize_proposal_from_pass(PROPOSAL_ID)
+
+    # dave, added by the other sync, is a removal now: counted and held, not lost.
+    assert pass_service.get_proposal.await_count == 2
+    assert await stored_usernames() == [("50001", "alice"), ("50004", "dave")]
+    assert summary.due == 1 and summary.held
+    assert any("changed during its sync" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.anyio
+async def test_a_proposal_that_keeps_changing_fails_the_sync(monkeypatch):
+    await store_proposal([ALICE])
+    pi = pass_person("50001", "a@example.org")
+    mock_pass(monkeypatch, [pi], pi)
+    pass_proposal = pass_service.get_proposal.return_value
+    count = iter(range(100))
+
+    async def always_changed(proposal_id, facility_name):
+        proposal = await proposal_service.proposal_by_id(PROPOSAL_ID)
+        proposal.users.append(user(f"6000{next(count)}", None))
+        await proposal.save()
+        return pass_proposal
+
+    monkeypatch.setattr(
+        pass_service, "get_proposal", AsyncMock(side_effect=always_changed)
+    )
+    monkeypatch.setattr(
+        bnlpeople_service,
+        "get_username_by_id",
+        AsyncMock(return_value=UsernameLookupResult(FOUND, "alice")),
+    )
+
+    with pytest.raises(
+        sync_service.ProposalChangedError, match="kept changing during 3 sync attempts"
+    ):
+        await sync_service.synchronize_proposal_from_pass(PROPOSAL_ID)
+    assert pass_service.get_proposal.await_count == 3
+
+
+@pytest.mark.anyio
+async def test_a_removal_that_fails_to_write_is_skipped_not_the_job(
+    monkeypatch, caplog
+):
+    use_limit(monkeypatch, 50, "enforce")
+    await setup_two_removals(monkeypatch)
+    await Proposal(
+        proposal_id="999777", data_session="pass-999777", users=[ALICE, BOB, CAROL]
+    ).insert()
+    collection = Proposal.get_pymongo_collection()
+    writes = []
+
+    async def second_write_fails(*args, **kwargs):
+        writes.append(args)
+        if len(writes) == 2:
+            raise AutoReconnect("database went away")
+        return await collection.update_one(*args, **kwargs)
+
+    with caplog.at_level(logging.INFO, logger=APP_LOGGER):
+        async with sync_service._sync_job():
+            for proposal_id in [PROPOSAL_ID, "999777"]:
+                await sync_service.synchronize_proposal_from_pass(proposal_id)
+            # Only the writes of the held removals at the end of the job fail.
+            monkeypatch.setattr(
+                Proposal,
+                "get_pymongo_collection",
+                lambda *args: SimpleNamespace(
+                    find_one=collection.find_one, update_one=second_write_fails
+                ),
+            )
+
+    # The first proposal's removals are written, the second's stay held.
+    assert await stored_usernames() == ALL_WRITTEN
+    second = await proposal_service.proposal_by_id("999777")
+    assert sorted((u.bnl_id, u.username) for u in second.users) == ALL_HELD
+    lines = removal_lines(caplog)
+    assert lines[0] == (
+        logging.WARNING,
+        (
+            "Username removals for job not written on 1 proposals (0 changed during"
+            " the job, 1 failed to write: AutoReconnect); the next sync finds them"
+            " again"
+        ),
+    )
+    assert lines[1][1].endswith("mode enforce, written")
 
 
 async def run_cycle_job(monkeypatch, proposal_ids):
@@ -517,6 +683,94 @@ async def test_a_release_that_cannot_queue_its_job_leaves_the_removals_releasabl
     release = await background_service.release_removals(job.id, "admin2")
     assert release.sync_parameters.allow_removals is True
     assert (await background_service.job_by_id(job.id)).removals_released_by == "admin2"
+
+
+@pytest.mark.anyio
+async def test_a_release_cancelled_while_queueing_leaves_the_removals_releasable(
+    monkeypatch,
+):
+    job = await held_job()
+    monkeypatch.setattr(
+        background_service,
+        "create_background_job",
+        AsyncMock(side_effect=asyncio.CancelledError()),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await background_service.release_removals(job.id, "admin1")
+
+    held = await background_service.job_by_id(job.id)
+    assert held.removals_released_by is None
+
+
+@pytest.mark.anyio
+async def test_the_job_worker_records_the_counts_of_a_failed_sync(monkeypatch):
+    job = BackgroundJob(
+        action=JobActions.synchronize_proposals_for_cycle,
+        sync_parameters=JobSyncParameters(cycle="2026-3", facility="nsls2"),
+    )
+    await job.save()
+    failure = RuntimeError("PASS went away")
+    failure.removal_summary = RemovalSummary(
+        3, {"left_proposal": 3}, {PROPOSAL_ID: 3}, True
+    )
+    monkeypatch.setattr(
+        sync_service,
+        "worker_synchronize_proposals_for_cycle_from_pass",
+        AsyncMock(side_effect=failure),
+    )
+    monkeypatch.setattr(
+        background_service,
+        "pending_jobs",
+        AsyncMock(side_effect=[[job], asyncio.CancelledError()]),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await background_service.worker_function()
+
+    done = await background_service.job_by_id(job.id)
+    assert done.processing_status == JobStatus.failed
+    assert (done.removals_due, done.removal_causes, done.removal_proposals) == (
+        3,
+        {"left_proposal": 3},
+        {PROPOSAL_ID: 3},
+    )
+    # Nothing is held by a failed job, so there is nothing to release.
+    assert done.removals_held is False
+
+
+@pytest.mark.anyio
+async def test_the_job_worker_survives_a_failure_to_record_a_failed_syncs_counts(
+    monkeypatch,
+):
+    job = BackgroundJob(
+        action=JobActions.synchronize_proposals_for_cycle,
+        sync_parameters=JobSyncParameters(cycle="2026-3", facility="nsls2"),
+    )
+    await job.save()
+    failure = RuntimeError("PASS went away")
+    failure.removal_summary = RemovalSummary(1, {"cleared": 1}, {PROPOSAL_ID: 1}, False)
+    monkeypatch.setattr(
+        sync_service,
+        "worker_synchronize_proposals_for_cycle_from_pass",
+        AsyncMock(side_effect=failure),
+    )
+    monkeypatch.setattr(
+        background_service,
+        "record_removals",
+        AsyncMock(side_effect=AutoReconnect("database went away")),
+    )
+    pending = AsyncMock(side_effect=[[job], [], asyncio.CancelledError()])
+    monkeypatch.setattr(background_service, "pending_jobs", pending)
+
+    with pytest.raises(asyncio.CancelledError):
+        await background_service.worker_function()
+
+    # The loop went on to look for the next job, and the failed job was completed.
+    assert pending.await_count == 3
+    done = await background_service.job_by_id(job.id)
+    assert done.processing_status == JobStatus.failed
+    assert done.is_finished
 
 
 @pytest.mark.anyio

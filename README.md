@@ -198,7 +198,10 @@ In `enforce` mode a job writes everything else at once and leaves the removed us
 writes the removals if there are no more than the limit; a proposal that changed in the meantime is skipped, and the
 next sync finds its removals again. With more than the limit, the job holds them all back and sets `removals_held` on
 its job record, next to `removals_due`, `removal_causes` and `removal_proposals` (proposal ID and count). If the job
-fails, no removal is written, and a job over the limit logs no warning, as there is nothing to release.
+fails before it ends, no removal is written, and a job over the limit logs no warning, as there is nothing to
+release. Writing the removals at the end does not fail the job: a proposal that changed in the meantime, or whose
+read or write fails, is skipped and logged, and the next sync finds its removals again. A failed job still records the
+removals it counted.
 
 Holding back a `changed` removal keeps the old username in place of the new one, so the new username is written only
 once the removals are released (or a later job is within the limit). That keeps the person's access as it was, but

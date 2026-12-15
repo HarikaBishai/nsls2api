@@ -252,6 +252,13 @@ async def worker_synchronize_proposal_types_from_pass(
     )
 
 
+_SYNC_ATTEMPTS = 3
+
+
+class ProposalChangedError(Exception):
+    """A proposal's users kept changing while it was being synchronized."""
+
+
 async def synchronize_proposal_from_pass(
     proposal_id: str, facility_name: FacilityName = FacilityName.nsls2
 ) -> None:
@@ -273,12 +280,36 @@ async def synchronize_proposal_from_pass(
     :type facility_name: FacilityName
     :return: None
     """
+    # The users are written only if nobody changed them since they were read, so a
+    # concurrent sync of the same proposal cannot drop usernames uncounted.
+    for _ in range(_SYNC_ATTEMPTS):
+        if await _synchronize_proposal_once(proposal_id, facility_name):
+            return
+        logger.info(
+            f"Proposal {proposal_id} changed during its sync; synchronizing it again."
+        )
+    raise ProposalChangedError(
+        f"Proposal {proposal_id} kept changing during {_SYNC_ATTEMPTS} sync attempts."
+    )
+
+
+async def _synchronize_proposal_once(
+    proposal_id: str, facility_name: FacilityName
+) -> bool:
+    """One sync of a proposal; False if its users changed before they were written."""
+
     beamline_list = []
     user_list = []
     saf_list = []
 
-    current_proposal = await Proposal.find_one(Proposal.proposal_id == str(proposal_id))
-    stored_list = current_proposal.users if current_proposal is not None else None
+    stored_raw = await Proposal.get_pymongo_collection().find_one(
+        {"proposal_id": str(proposal_id)}, {"users": 1}
+    )
+    stored_list = (
+        [User(**u) for u in stored_raw.get("users") or []]
+        if stored_raw is not None
+        else None
+    )
     stored_users = _stored_users_by_bnl_id(stored_list)
 
     try:
@@ -378,26 +409,33 @@ async def synchronize_proposal_from_pass(
         last_updated=datetime.datetime.now(),
     )
 
-    response = await Proposal.find_one(Proposal.proposal_id == str(proposal_id)).upsert(
-        Set(
-            {
-                Proposal.title: pass_proposal.Title,
-                Proposal.data_session: data_session,
-                Proposal.pass_type_id: str(pass_proposal.Proposal_Type_ID),
-                Proposal.type: pass_proposal.Proposal_Type_Description,
-                Proposal.instruments: beamline_list,
-                Proposal.safs: saf_list,
-                Proposal.users: users_written,
-                Proposal.last_updated: datetime.datetime.now(),
-            }
-        ),
-        on_insert=proposal,
-        response_type=UpdateResponse.UPDATE_RESULT,
-    )
+    fields = {
+        Proposal.title: pass_proposal.Title,
+        Proposal.data_session: data_session,
+        Proposal.pass_type_id: str(pass_proposal.Proposal_Type_ID),
+        Proposal.type: pass_proposal.Proposal_Type_Description,
+        Proposal.instruments: beamline_list,
+        Proposal.safs: saf_list,
+        Proposal.users: users_written,
+        Proposal.last_updated: datetime.datetime.now(),
+    }
+    if stored_raw is None:
+        response = await Proposal.find_one(
+            Proposal.proposal_id == str(proposal_id)
+        ).upsert(
+            Set(fields), on_insert=proposal, response_type=UpdateResponse.UPDATE_RESULT
+        )
+    else:
+        response = await Proposal.find_one(
+            {"_id": stored_raw["_id"], "users": stored_raw.get("users")}
+        ).update(Set(fields), response_type=UpdateResponse.UPDATE_RESULT)
+        if response.matched_count == 0:
+            return False
     logger.debug(f"Response: {response}")
     username_removal_service.record(
         str(proposal_id), stored_list, user_list, users_written
     )
+    return True
 
 
 @contextlib.asynccontextmanager
