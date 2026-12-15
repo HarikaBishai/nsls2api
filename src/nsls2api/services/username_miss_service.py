@@ -24,7 +24,7 @@ from pymongo.errors import DuplicateKeyError
 
 from nsls2api.infrastructure.config import get_settings
 from nsls2api.infrastructure.logging import logger
-from nsls2api.models.username_misses import UsernameMiss
+from nsls2api.models.username_misses import EXPIRY, UsernameMiss
 
 
 class _JobMisses:
@@ -105,17 +105,30 @@ async def _count_miss(key: str, source: str) -> dict:
         "checks": 1,
         "last_counted_at": now,
     }
-    # The run continues: count this check if the last one is old enough.
+    expired = now - EXPIRY
+    # The run continues: count this check if the last one is old enough, but not
+    # expired (MongoDB deletes expired records only some time after they expire).
     counted = await collection.find_one_and_update(
-        {"bnl_id": key, "source": source, "last_counted_at": {"$lte": now - interval}},
+        {
+            "bnl_id": key,
+            "source": source,
+            "last_counted_at": {"$lte": now - interval, "$gt": expired},
+        },
         {"$inc": {"checks": 1}, "$set": {"last_counted_at": now}},
         return_document=ReturnDocument.AFTER,
     )
     if counted is not None:
         return counted
-    # A run counted from another source starts again.
+    # A run counted from another source, or expired but not yet deleted, starts
+    # again.
     restarted = await collection.find_one_and_update(
-        {"bnl_id": key, "source": {"$ne": source}},
+        {
+            "bnl_id": key,
+            "$or": [
+                {"source": {"$ne": source}},
+                {"last_counted_at": {"$lte": expired}},
+            ],
+        },
         {"$set": first_check},
         return_document=ReturnDocument.AFTER,
     )

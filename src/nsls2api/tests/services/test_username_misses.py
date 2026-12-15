@@ -153,6 +153,31 @@ async def test_another_source_starts_the_run_again():
 
 
 @pytest.mark.anyio
+async def test_an_expired_record_not_yet_deleted_starts_the_run_again():
+    # MongoDB deletes expired records some time after they expire.
+    await username_miss_service.may_clear(LIFE_NUMBER, SOURCE)
+    await UsernameMiss.get_pymongo_collection().update_one(
+        {"bnl_id": LIFE_NUMBER},
+        {
+            "$set": {
+                "checks": 9,
+                "missing_since": datetime.datetime.now() - datetime.timedelta(days=120),
+                "last_counted_at": datetime.datetime.now()
+                - datetime.timedelta(days=91),
+            }
+        },
+    )
+
+    assert await username_miss_service.may_clear(LIFE_NUMBER, SOURCE) is False
+
+    record = await miss()
+    assert record["checks"] == 1
+    assert record["missing_since"] > datetime.datetime.now() - datetime.timedelta(
+        minutes=1
+    )
+
+
+@pytest.mark.anyio
 async def test_ids_that_differ_only_in_case_are_one_person():
     await username_miss_service.may_clear(" ab123 ", SOURCE)
     await username_miss_service.found("AB123")

@@ -3,6 +3,9 @@ import datetime
 import beanie
 import pymongo
 
+# A record not counted for this long is over: the next "not found" starts again.
+EXPIRY = datetime.timedelta(days=90)
+
 
 class UsernameMiss(beanie.Document):
     """A person whose stored username the directory no longer finds.
@@ -32,6 +35,6 @@ class UsernameMiss(beanie.Document):
             pymongo.IndexModel(
                 keys=[("last_counted_at", pymongo.ASCENDING)],
                 name="last_counted_at_expiring",
-                expireAfterSeconds=int(datetime.timedelta(days=90).total_seconds()),
+                expireAfterSeconds=int(EXPIRY.total_seconds()),
             ),
         ]
