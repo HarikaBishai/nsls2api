@@ -1,10 +1,12 @@
 import asyncio
+import datetime
 import logging
 import random
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import bson
+import pymongo
 import pytest
 from pymongo.errors import AutoReconnect
 
@@ -447,11 +449,41 @@ async def test_a_new_proposal_is_created_with_every_field(monkeypatch):
 
     await sync_service.synchronize_proposal_from_pass(PROPOSAL_ID)
 
+    # Created on the first attempt, with an ID of its own.
+    pass_service.get_proposal.assert_awaited_once()
+    raw = await Proposal.get_pymongo_collection().find_one({"proposal_id": PROPOSAL_ID})
+    assert isinstance(raw["_id"], bson.ObjectId)
     proposal = await proposal_service.proposal_by_id(PROPOSAL_ID)
     assert proposal.title == "Test proposal"
     assert proposal.data_session == f"pass-{PROPOSAL_ID}"
     assert proposal.pass_type_id == "123"
     assert await stored_usernames() == ALL_WRITTEN
+
+
+@pytest.mark.anyio
+async def test_several_new_proposals_can_be_created(monkeypatch):
+    await setup_two_removals(monkeypatch)
+    pass_proposal = pass_service.get_proposal.return_value
+    monkeypatch.setattr(
+        pass_service,
+        "get_proposal",
+        AsyncMock(
+            side_effect=lambda proposal_id, facility_name: pass_proposal.model_copy(
+                update={"Proposal_ID": int(proposal_id)}
+            )
+        ),
+    )
+
+    for proposal_id in ["111111", "222222", "333333"]:
+        await sync_service.synchronize_proposal_from_pass(proposal_id)
+
+    ids = [
+        d["_id"]
+        async for d in Proposal.get_pymongo_collection().find(
+            {"proposal_id": {"$in": ["111111", "222222", "333333"]}}
+        )
+    ]
+    assert len(ids) == 3 and all(isinstance(i, bson.ObjectId) for i in ids)
 
 
 @pytest.mark.anyio
@@ -843,6 +875,56 @@ async def test_a_job_that_held_nothing_cannot_be_released():
 
     with pytest.raises(background_service.ReleaseError):
         await background_service.release_removals(job.id, "admin1")
+
+
+@pytest.mark.anyio
+async def test_only_one_worker_can_start_a_job():
+    job = BackgroundJob(action=JobActions.synchronize_proposal)
+    await job.save()
+
+    starts = await asyncio.gather(
+        *(background_service.start_job(job.id) for _ in range(4))
+    )
+
+    assert sum(s is not None for s in starts) == 1
+    started = await background_service.job_by_id(job.id)
+    assert started.processing_status == JobStatus.processing
+    assert started.started_date is not None
+
+
+@pytest.mark.anyio
+async def test_adding_a_cycle_keeps_users_another_sync_wrote(monkeypatch):
+    await store_proposal([ALICE])
+    monkeypatch.setattr(
+        proposal_service,
+        "fetch_proposals_for_cycle",
+        AsyncMock(return_value=[PROPOSAL_ID]),
+    )
+    # Another sync writes dave while the cycle is being added: just before the
+    # cycle update writes its timestamp, the only call between its read and write.
+    client = pymongo.MongoClient(get_settings().mongodb_dsn.unicode_string())
+    proposals = client.get_default_database()[Proposal.get_collection_name()]
+    now = datetime.datetime.now
+
+    class AnotherSyncWritesFirst(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            proposals.update_one(
+                {"proposal_id": PROPOSAL_ID},
+                {"$push": {"users": user("50004", "dave").model_dump()}},
+            )
+            return now(tz)
+
+    monkeypatch.setattr(
+        sync_service, "datetime", SimpleNamespace(datetime=AnotherSyncWritesFirst)
+    )
+    try:
+        await sync_service.update_proposals_with_cycle("2026-3")
+    finally:
+        client.close()
+
+    assert await stored_usernames() == [("50001", "alice"), ("50004", "dave")]
+    assert (await proposal_service.proposal_by_id(PROPOSAL_ID)).cycles == ["2026-3"]
 
 
 @pytest.mark.anyio

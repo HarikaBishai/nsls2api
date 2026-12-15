@@ -34,20 +34,25 @@ async def pending_jobs(limit=1_000) -> list[BackgroundJob]:
 
 
 async def start_job(job_id: bson.ObjectId) -> BackgroundJob | None:
-    job = await job_by_id(job_id)
-    if not job:
-        raise Exception(f"No job with ID {job_id} found.")
+    """Claim an awaiting job for this worker, in one atomic write.
 
-    if job.processing_status != JobStatus.awaiting:
-        raise Exception(
-            f"Cannot start job {job_id} with status {job.processing_status}."
-        )
-
-    job.processing_status = JobStatus.processing
-    job.started_date = datetime.datetime.now()
-    await job.save()
-
-    return job
+    Every application worker polls the same queue; only the one whose claim
+    succeeds runs the job. Returns None if the job is no longer awaiting.
+    """
+    claimed = await BackgroundJob.get_pymongo_collection().update_one(
+        {"_id": job_id, "processing_status": JobStatus.awaiting},
+        {
+            "$set": {
+                "processing_status": JobStatus.processing,
+                "started_date": datetime.datetime.now(),
+            }
+        },
+    )
+    if claimed.modified_count != 1:
+        if await job_by_id(job_id) is None:
+            raise Exception(f"No job with ID {job_id} found.")
+        return None
+    return await job_by_id(job_id)
 
 
 async def complete_job(
@@ -191,8 +196,10 @@ async def worker_function():
         # Only process one job per iteration
         job = jobs[0]
         try:
+            if await start_job(job.id) is None:
+                # Another worker claimed it first.
+                continue
             logger.info(f"Starting new job {job.id} with action {job.action}.")
-            await start_job(job.id)
         except Exception as e:
             logger.error(f"Error starting new job {job.id}: {e}")
             continue

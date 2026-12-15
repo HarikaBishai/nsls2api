@@ -426,8 +426,9 @@ async def _synchronize_proposal_once(
         response = await Proposal.get_pymongo_collection().update_one(
             {"proposal_id": str(proposal_id)},
             {
+                # Leave _id out (the encoder names it so), for MongoDB to assign.
                 "$setOnInsert": Encoder(
-                    exclude={"id", "revision_id"}, to_db=True
+                    exclude={"_id", "id", "revision_id"}, to_db=True
                 ).encode(proposal)
             },
             upsert=True,
@@ -483,9 +484,15 @@ async def update_proposals_with_cycle(
         try:
             proposal = await proposal_service.proposal_by_id(proposal_id)
             if proposal is not None:
-                await proposal.update(AddToSet({Proposal.cycles: cycle_name}))
-                proposal.last_updated = datetime.datetime.now()
-                await proposal.save()  # type: ignore[union-attr]
+                # Only these two fields: saving the whole proposal could overwrite
+                # the users written by a sync in the meantime, uncounted.
+                await Proposal.get_pymongo_collection().update_one(
+                    {"_id": proposal.id},
+                    {
+                        "$addToSet": {"cycles": cycle_name},
+                        "$set": {"last_updated": datetime.datetime.now()},
+                    },
+                )
             else:
                 logger.warning(f"Proposal with ID {proposal_id} not found.")
         except LookupError as error:
