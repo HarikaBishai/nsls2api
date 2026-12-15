@@ -4,6 +4,7 @@ import logging
 from unittest.mock import AsyncMock
 
 import pytest
+from pymongo.errors import DuplicateKeyError
 
 from nsls2api.infrastructure.config import get_settings
 from nsls2api.models.proposals import Proposal
@@ -167,6 +168,31 @@ async def test_concurrent_checks_make_one_record_and_one_check():
 
     assert await UsernameMiss.count() == 1
     assert (await miss())["checks"] == 1
+
+
+@pytest.mark.anyio
+async def test_a_record_deleted_during_a_concurrent_first_check_keeps_the_username(
+    monkeypatch,
+):
+    # Another job inserts the first record, then a third finds the person and
+    # deletes it, between this job's insert and its read.
+    collection = UsernameMiss.get_pymongo_collection()
+
+    class RacingJobs:
+        def __getattr__(self, name):
+            return getattr(collection, name)
+
+        async def find_one_and_update(self, query, update, *args, **kwargs):
+            if kwargs.get("upsert"):
+                raise DuplicateKeyError("E11000 duplicate key error")
+            return await collection.find_one_and_update(query, update, *args, **kwargs)
+
+        async def find_one(self, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(UsernameMiss, "get_pymongo_collection", lambda *a: RacingJobs())
+
+    assert await username_miss_service.may_clear(LIFE_NUMBER, SOURCE) is False
 
 
 @pytest.mark.anyio

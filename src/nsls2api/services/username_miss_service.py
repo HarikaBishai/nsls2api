@@ -132,4 +132,6 @@ async def _count_miss(key: str, source: str) -> dict:
     except DuplicateKeyError:
         # Another job inserted it at the same moment.
         current = await collection.find_one({"bnl_id": key})
-    return current
+    # Found, and the record deleted, by yet another job in between: this is then a
+    # first check, which keeps the username.
+    return current or {"bnl_id": key, **first_check}
