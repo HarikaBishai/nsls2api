@@ -77,11 +77,6 @@ async def complete_job(
 
 
 async def record_removals(job_id: bson.ObjectId, summary: RemovalSummary) -> None:
-    if summary.held:
-        logger.warning(
-            f"Job {job_id} holds {summary.due} username removals; an admin releases"
-            f" them with POST /v1/jobs/{job_id}/release-removals"
-        )
     await BackgroundJob.get_pymongo_collection().update_one(
         {"_id": job_id},
         {
@@ -93,6 +88,30 @@ async def record_removals(job_id: bson.ObjectId, summary: RemovalSummary) -> Non
             }
         },
     )
+    # Only once recorded: before that, the job cannot be released.
+    if summary.held:
+        logger.warning(
+            f"Job {job_id} holds {summary.due} username removals; an admin releases"
+            f" them with POST /v1/jobs/{job_id}/release-removals"
+        )
+
+
+async def _record_removals_of_finished_sync(
+    job_id: bson.ObjectId, summary: RemovalSummary
+) -> None:
+    """Record a sync's removals without failing the job: its sync is done either way.
+
+    If the record cannot be written, held removals stay in place and the next
+    sync holds them again, on a job that can be released.
+    """
+    try:
+        await record_removals(job_id, summary)
+    except Exception as error:
+        logger.error(
+            f"Could not record the username removals of job {job_id}"
+            f" (due {summary.due}, held {summary.held}); the next sync counts them"
+            f" again: {error!r}"
+        )
 
 
 class ReleaseError(Exception):
@@ -232,7 +251,7 @@ async def worker_function():
                         job.sync_parameters.facility,
                         allow_removals=job.sync_parameters.allow_removals,
                     )
-                    await record_removals(job.id, summary)
+                    await _record_removals_of_finished_sync(job.id, summary)
                 case JobActions.synchronize_proposals_for_cycle:
                     logger.info(
                         f"Processing job {job.id} to synchronize proposals for the {job.sync_parameters.facility} facility's cycle {job.sync_parameters.cycle} (from {job.sync_parameters.sync_source})."
@@ -242,7 +261,7 @@ async def worker_function():
                         job.sync_parameters.facility,
                         allow_removals=job.sync_parameters.allow_removals,
                     )
-                    await record_removals(job.id, summary)
+                    await _record_removals_of_finished_sync(job.id, summary)
                 case JobActions.synchronize_proposal_types:
                     logger.info(
                         f"Processing job {job.id} to synchronize proposal types for the {job.sync_parameters.facility} facility (from {job.sync_parameters.sync_source})."

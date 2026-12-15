@@ -962,6 +962,60 @@ async def test_the_job_worker_passes_the_release_on_and_records_the_counts(
     ) == (3, {"changed": 3}, {PROPOSAL_ID: 3}, False)
 
 
+@pytest.mark.anyio
+async def test_a_sync_whose_counts_cannot_be_recorded_still_succeeds(
+    monkeypatch, caplog
+):
+    job = BackgroundJob(
+        action=JobActions.synchronize_proposal,
+        sync_parameters=JobSyncParameters(proposal_id=PROPOSAL_ID, facility="nsls2"),
+    )
+    await job.save()
+    monkeypatch.setattr(
+        sync_service,
+        "worker_synchronize_proposal_from_pass",
+        AsyncMock(
+            return_value=RemovalSummary(812, {"cleared": 812}, {PROPOSAL_ID: 812}, True)
+        ),
+    )
+    monkeypatch.setattr(
+        background_service,
+        "pending_jobs",
+        AsyncMock(side_effect=[[job], asyncio.CancelledError()]),
+    )
+    collection = BackgroundJob.get_pymongo_collection()
+
+    class RecordingFails:
+        def __getattr__(self, name):
+            return getattr(collection, name)
+
+        async def update_one(self, query, update, *args, **kwargs):
+            if "removals_held" in update.get("$set", {}):
+                raise AutoReconnect("database went away")
+            return await collection.update_one(query, update, *args, **kwargs)
+
+    monkeypatch.setattr(
+        BackgroundJob, "get_pymongo_collection", lambda *args: RecordingFails()
+    )
+
+    with (
+        caplog.at_level(logging.INFO, logger=APP_LOGGER),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await background_service.worker_function()
+
+    done = await background_service.job_by_id(job.id)
+    # The sync did its work: the job is a success, just without its counts.
+    assert done.processing_status == JobStatus.success
+    assert (done.removals_due, done.removals_held) == (None, False)
+    # No admin is told to release what the job record cannot show as held.
+    assert not any("holds 812" in m for m in caplog.messages)
+    assert any(
+        m.startswith(f"Could not record the username removals of job {job.id}")
+        for m in caplog.messages
+    )
+
+
 def test_the_alert_text_is_fixed():
     # The alert rule matches this text.
     assert username_removal_service.OVER_LIMIT == "Username removals over limit for job"

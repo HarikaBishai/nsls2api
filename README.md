@@ -201,7 +201,9 @@ its job record, next to `removals_due`, `removal_causes` and `removal_proposals`
 fails before it ends, no removal is written, and a job over the limit logs no warning, as there is nothing to
 release. Writing the removals at the end does not fail the job: a proposal that changed in the meantime, or whose
 read or write fails, is skipped and logged, and the next sync finds its removals again. A failed job still records the
-removals it counted.
+removals it counted. If a finished sync's counts cannot be written to its job record, the job still succeeds and logs
+an ERROR instead of the "holds" WARNING, as it cannot be released; the usernames stay in place and the next sync holds
+them again.
 
 Holding back a `changed` removal keeps the old username in place of the new one, so the new username is written only
 once the removals are released (or a later job is within the limit). That keeps the person's access as it was, but
