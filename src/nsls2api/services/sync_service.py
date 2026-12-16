@@ -8,6 +8,7 @@ from beanie.operators import AddToSet, Set
 
 from nsls2api.api.models.facility_model import FacilityName
 from nsls2api.api.models.person_model import ActiveDirectoryUser
+from nsls2api.infrastructure.config import get_settings
 from nsls2api.infrastructure.logging import logger
 from nsls2api.models.beamlines import Beamline
 from nsls2api.models.cycles import Cycle
@@ -28,6 +29,7 @@ from nsls2api.services import (
     pass_service,
     proposal_service,
     user_lookup_service,
+    username_miss_service,
     username_removal_service,
 )
 
@@ -59,6 +61,14 @@ async def _username_for_sync(bnl_id: str | None, stored: User | None) -> str | N
     result = await user_lookup_service.get_username_by_id(bnl_id)
     if result.status == UsernameLookupStatus.FAILED:
         return stored.username if stored else None
+    if result.status == UsernameLookupStatus.NOT_FOUND:
+        # Keep a stored username until the person has been missing long enough.
+        if stored is not None and stored.username:
+            source = get_settings().user_lookup_source
+            if not await username_miss_service.may_clear(bnl_id, source):
+                return stored.username
+        return None
+    await username_miss_service.found(bnl_id)
     return result.username
 
 
@@ -270,7 +280,8 @@ async def synchronize_proposal_from_pass(
     and updates or inserts the corresponding Proposal document in the database.
     PASS decides who is on the proposal. For each of those people, a failed
     directory lookup keeps the username stored for the same BNL ID; a
-    not-found result clears it.
+    not-found result clears it only once the person has been missing long
+    enough and on enough checks in a row (username_miss_service).
     Empty IDs and the TBD and IDK placeholders are not looked up or matched.
     Inside a sync job, usernames taken off the proposal count towards the job's
     removal limit; in enforce mode they may be held back (username_removal_service).
@@ -452,8 +463,9 @@ async def _synchronize_proposal_once(
 async def _sync_job(
     allow_removals: bool = False,
 ) -> AsyncIterator[username_removal_service.JobRemovals]:
-    """One sync job: each person looked up once, and the limit on removals."""
-    with user_lookup_service.lookup_cache():
+    """One sync job: each person looked up and decided once, and the limit on
+    removals."""
+    with user_lookup_service.lookup_cache(), username_miss_service.miss_tracking():
         async with username_removal_service.removal_limit(allow_removals) as job:
             yield job
 

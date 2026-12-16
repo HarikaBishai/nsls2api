@@ -87,6 +87,14 @@ class Settings(BaseSettings):
     username_removal_limit: int = Field(default=50, ge=0)
     username_removal_limit_mode: Literal["log", "enforce"] = "log"
 
+    # A stored username the lookup no longer finds is kept until the person has been
+    # missing for this many days and on this many checks in a row, counting at most
+    # one check per interval (see nsls2api.services.username_miss_service). 0 days
+    # and 1 check clear it at once.
+    username_missing_min_days: float = Field(default=7.0, ge=0)
+    username_missing_min_checks: int = Field(default=3, ge=1)
+    username_missing_check_interval_hours: float = Field(default=1.0, ge=0)
+
     # Graph lookup service client (see nsls2api.services.graph_lookup_service)
     graph_lookup_socket: str = "/run/nsls2api-graph-lookup/lookup.sock"
     graph_lookup_timeout: float = Field(default=60.0, gt=0)

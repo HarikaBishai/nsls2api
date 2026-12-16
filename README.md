@@ -129,7 +129,23 @@ label; Loki detects it, so query it with `{service_name="nsls2api"} | detected_l
 During a proposal sync the API looks up each person's username by life number, from BNL People or from the
 Graph lookup service (`nsls2api-graph-lookup/`, which runs on the API host and answers over a unix socket).
 There is no automatic fallback between the two. A lookup that fails, from either source, keeps the stored
-username; only a "not found" answer can clear it.
+username; only a "not found" answer can clear it, and only after a grace period.
+
+A stored username that the lookup no longer finds is kept, and the person's life number is recorded in the
+`username_misses` collection with the time it was first missing and the number of checks in a row. The username is
+cleared only once the person has been missing for at least `USERNAME_MISSING_MIN_DAYS` and on at least
+`USERNAME_MISSING_MIN_CHECKS` checks. A check counts at most once per `USERNAME_MISSING_CHECK_INTERVAL_HOURS`, so a
+full resync of every cycle is one check, not one per cycle. A lookup that finds the person deletes the record; a
+failed lookup neither counts nor deletes it. A record counted from one source starts again when the other source
+answers, so after a switch only the new source's answers count. A record not counted for 90 days expires. Each job
+logs one INFO line with counts only: `Usernames not found for job: kept <n>, cleared <n> (people)`. A cleared
+username is a removal with the cause `cleared`, under the removal limit below.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `USERNAME_MISSING_MIN_DAYS` | `7` | Days a person must have been missing before their stored username is cleared |
+| `USERNAME_MISSING_MIN_CHECKS` | `3` | "Not found" checks in a row needed as well; `0` days and `1` check clear at once |
+| `USERNAME_MISSING_CHECK_INTERVAL_HOURS` | `1` | Shortest time between two counted checks of the same person |
 
 Within one sync job (one proposal, or one cycle with its commissioning proposals) each person is looked up once,
 and the answer, a failed one too, is used for the rest of the job; the next job asks again. At the end of the job

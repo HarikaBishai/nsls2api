@@ -47,6 +47,15 @@ from nsls2api.tests.services.helpers import (
 FOUND = UsernameLookupStatus.FOUND
 NOT_FOUND = UsernameLookupStatus.NOT_FOUND
 
+
+@pytest.fixture(autouse=True)
+def no_missing_grace(monkeypatch):
+    # These tests are about the removal limit: a "not found" clears at once here.
+    # The grace period itself is tested in test_username_misses.py.
+    monkeypatch.setattr(get_settings(), "username_missing_min_days", 0)
+    monkeypatch.setattr(get_settings(), "username_missing_min_checks", 1)
+
+
 ALICE = stored_user("50001", "a@example.org", "alice")
 BOB = stored_user("50002", "b@example.org", "bob")
 CAROL = stored_user("50003", "c@example.org", "carol")

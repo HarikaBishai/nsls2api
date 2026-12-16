@@ -259,7 +259,7 @@ async def test_username_is_not_reused_by_email_when_life_number_is_missing(monke
 
 
 @pytest.mark.anyio
-async def test_success_and_not_found_update_existing_usernames(monkeypatch):
+async def test_success_updates_and_a_first_not_found_keeps_usernames(monkeypatch):
     await store_proposal(
         [
             stored_user("50001", "one@example.org", "old"),
@@ -282,7 +282,8 @@ async def test_success_and_not_found_update_existing_usernames(monkeypatch):
     proposal = await proposal_service.proposal_by_id(PROPOSAL_ID)
     users = {user.bnl_id: user for user in proposal.users}
     assert users["50001"].username == "updated"
-    assert users["50002"].username is None
+    # Kept until the person has been missing long enough (username_miss_service).
+    assert users["50002"].username == "old-two"
     assert users["50001"].is_pi
     # The PI is also an experimenter, so is looked up once, not twice.
     assert directory.await_count == 2

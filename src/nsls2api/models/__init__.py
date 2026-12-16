@@ -6,6 +6,7 @@ from nsls2api.models import (
     jobs,
     proposal_types,
     proposals,
+    username_misses,
 )
 
 all_models = [
@@ -17,4 +18,5 @@ all_models = [
     apikeys.ApiKey,
     apikeys.ApiUser,
     jobs.BackgroundJob,
+    username_misses.UsernameMiss,
 ]
